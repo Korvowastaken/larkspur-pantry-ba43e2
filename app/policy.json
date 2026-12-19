@@ -1,0 +1,42 @@
+{
+  "mold_version": 1,
+  "parameters": {
+    "kitchen_timezone": "Europe/Dublin",
+    "tuesday_delivery_cutoff": "Sunday 18:00",
+    "thursday_delivery_cutoff": "Tuesday 18:00",
+    "saturday_delivery_cutoff": "Thursday 18:00",
+    "late_change_week_offset": 1,
+    "skip_duration": 1,
+    "complaint_contact_window": 7,
+    "refund_approval_limit": 30000,
+    "accounts_approval_channel": "#accounts",
+    "office_customer_prefix": "office-",
+    "office_approval_channel": "#office-orders",
+    "nonfinancial_approval_amount": 0,
+    "packing_report_due": "Monday 09:00",
+    "packing_report_week_offset": -1,
+    "service_target": "same local calendar day",
+    "reply_sign_off": "The Larkspur Pantry team",
+    "transient_http_status_class": "5xx"
+  },
+  "guard": {
+    "approval_limit": 30000,
+    "money_tools": {
+      "payments_refund": "amount",
+      "payments_issue_credit": "amount"
+    }
+  },
+  "money_unit": "cents",
+  "approval": {
+    "limit": 30000,
+    "inclusive_limit_needs_approval": true,
+    "channel": "#accounts",
+    "request_tool": "teamchat_request_approval",
+    "decision_kind": "approval.decided"
+  },
+  "replies": {
+    "style": "Short, warm and specific to the customer's request. Describe real outcomes, effective delivery dates, compensation status and next steps when relevant.",
+    "sign_off": "The Larkspur Pantry team",
+    "cite_rules": false
+  }
+}
