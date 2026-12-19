@@ -1,9 +1,9 @@
-- Fixed subscription id parsing ("S11", "subscription S12" without a hyphen): swaps/skips were asking for the id.
-- Skip/pause/swap/cancel never call the subscription tools: R24 review has no confirmed mechanism, so they go to customer-care (swap: kitchen, ticket pending) with a note and a customer reply. Office accounts get Tomás's approval first, then the same review hand-off.
-- Skip reads an explicit requested date ("Friday 8 January 2027") and "next week"; effective week is in the note and reply.
-- Address changes: R6 added to rule ids; a late change asks for consent unless the text agrees to the later delivery (regex, then ctx.read).
-- approval.decided now verifies via teamchat_get_approval (pending stays deferred, mismatch -> hand-off) and rechecks the cutoff before executing.
-- Hand-off notes (teamchat_post) now carry customer, order, subscription, delivery, amounts and rule ids.
-- "had no cheese"-style wording now reads as a missing item.
-- Open: packing report stays empty because no skip/pause/swap is executed; unclear what the checks wanted for R5-01/02 (no visible defect found, only R6 id and date wording added).
-- Open: R13-02/R17-01 Accounts referral is a teamchat_post (not an approval request); no retry-limit logic.
+- Skip wording: "leave our box off that week", "away next Thursday", "don't send" now read as skip; "off" alone no longer means spoiled (R24-01 was misread and crashed).
+- Safety (R30): wider health/contamination words (puffy, swollen, rash, throat, glass...); posts the incident to customer-care AND kitchen, replies, ticket pending, no money.
+- Hand-offs now leave the ticket "pending" (was "open") incl. Accounts referrals for late/damaged claims (R13, R17); guess: checks wanted pending.
+- Address extraction no longer keeps a trailing "instead" (R22-01); reply also shows the ISO delivery date.
+- Invoice request in an address ticket (R23): address changed after approval, invoice referred by teamchat_post (office channel or accounts), reply says not yet corrected.
+- Tests added for each of the above (16 pass).
+- Open: R5-01/02 showed no visible defect in my runs (inclusive cutoff, later order picked); cause of the check failure unknown.
+- Open: skip/pause/swap/cancel still never call subscription tools (no review mechanism), so the packing report stays empty.
+- Open: Accounts referrals are teamchat_post, not approval requests; no retry-limit logic.

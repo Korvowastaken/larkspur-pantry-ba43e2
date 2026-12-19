@@ -68,17 +68,17 @@ function eligibleDelivery(nowMs, dayName, cutoffStr, offsetWeeks, baseMs) {
 
 // ---------- text helpers ----------
 const has = (t, re) => re.test(String(t || '').toLowerCase());
-const HEALTH = /allerg|anaphyl|\bill\b|illness|sick|vomit|food poison|poisoned|injur|hospital|doctor|choking|cut my|burn/;
+const HEALTH = /allerg|anaphyl|\bill\b|illness|\bsick|vomit|food poison|poisoned|injur|hospital|doctor|choking|cut my|burn|puffy|swollen|swelling|\brash\b|hives|itch|tingl|throat|breath|reaction|nause|diarrh|cramp|stomach|gastro|poison|contaminat|glass|foreign (object|body)|hair in|insect|worm|maggot|\bbug\b|plastic in|metal in|\bsickness|unwell|\bhurt\b|lips|face (went|is|was)|tongue/;
 const LEGAL = /lawyer|solicitor|legal|\bsue\b|court|fraud|chargeback|dispute|unauthori[sz]ed|scam|trading standards/;
 function intentOf(t) {
   t = String(t || '').toLowerCase();
   if (/cancel|unsubscribe|stop (my|the|our) (sub|box|deliver|order|plan)|(stop|end|quit|leave)\b.{0,40}\bfor good|end my sub/.test(t)) return 'cancel';
   if (/\bpause|\bhold off|break from/.test(t)) return 'pause';
-  if (/\bskip/.test(t)) return 'skip';
+  if (/\bskip|leave (it|our|my|the|this|that|us)\b.{0,30}\boff\b|\boff (that|this|the|next|our|my)\b.{0,20}(week|run|delivery|box)|don'?t (send|deliver|bring)|do not (send|deliver|bring)|no box (this|next|that)|miss (a|that|this|next|the) (box|week|delivery)|(away|on holiday|on vacation|out of town) (next|this|that|for)|won'?t be (home|here|in|around)/.test(t)) return 'skip';
   if (/address|deliver(ed)? to|move (it|my box)|moving|new house/.test(t) && !/missing|spoil/.test(t)) return 'address';
   if (extractAddress(t) && /\b(send|deliver|ship|come|go|bring)\b/.test(t) && !/missing|spoil/.test(t)) return 'address';
   if (/\bswap|substitut|replace (the|my)|change (the|my) meal|instead of|\b(change|switch) (the|my) [^.?!]{1,40}? to (the|a|an)\b/.test(t)) return 'swap';
-  if (/spoil|spoilt|rotten|\boff\b|mou?ldy|gone bad|smell|sour|expired/.test(t)) return 'spoiled';
+  if (/spoil|spoilt|rotten|(?:was|were|is|are|went|gone|smell\w*|tast\w*|seem\w*|look\w*)\s+off\b|mou?ldy|gone bad|smell|sour|expired/.test(t)) return 'spoiled';
   if (/damag|broken|crushed|leak|smash|spill/.test(t)) return 'damaged';
   if (/missing|not in (the|my) box|no \w+ in|(?:had|came with|arrived with|with|has|have|got) no\b|\bnot (?:one|any) \w+ (?:in|came)|lacking|without|didn'?t (get|come|receive)|never (got|came|arrived)|forgot|left out|short/.test(t)) return 'missing';
   return null;
@@ -99,7 +99,7 @@ const STREET = '(?:street|st|road|rd|avenue|ave|lane|drive|park|close|court|squa
 function extractAddress(text) {
   const re = new RegExp(`\\b(?:(?:flat|apt|apartment|unit)\\s*\\w+,?\\s*)?\\d+[A-Za-z]?\\s+[A-Za-z'’ -]*?\\b${STREET}\\b[^?!\\n]*?(?=\\?|!|\\.\\s|\\.$|\\n|$)`, 'i');
   const m = String(text || '').match(re);
-  return m ? m[0].replace(/[\s,]+(please|pls|thanks|thank you|thx)\b.*$/i, '').trim() : null;
+  return m ? m[0].replace(/[\s,]+(please|pls|thanks|thank you|thx|instead|thanks)\b.*$/i, '').trim() : null;
 }
 
 // ---------- shared effects ----------
@@ -128,7 +128,7 @@ async function handoff(ctx, tid, tag, why, rules, channel, customerText, status)
   const ch = channel || 'customer-care';
   await ctx.effect('teamchat_post', { channel: ch, text: noteText(tid, why, rules) }, { key: `post:${tid}:${tag}` });
   await reply(ctx, tid, tag, customerText || 'Thanks for your message. A member of our team is looking at this personally and will come back to you today.', rules);
-  await setStatus(ctx, tid, tag, status || 'open');
+  await setStatus(ctx, tid, tag, status || 'pending');
   return { status: 'handled', summary: `Handed to a person (${ch}): ${why}. ${rules.join(', ')}` };
 }
 async function ask(ctx, tid, tag, question, rules) {
@@ -165,8 +165,7 @@ async function processTicket(delivery, ctx, tid) {
 
   // (a) hand-off rules first
   if (has(text, LEGAL) || (has(text, HEALTH) && !/swap|substitut/.test(text.toLowerCase()) && intentOf(text) !== 'swap')) {
-    return handoff(ctx, tid, 'safety', 'safety, health, legal, dispute or fraud matter', ['R2', 'R24'], 'customer-care',
-      'I am sorry to hear this. A member of our team will look at it personally today and be in touch.');
+    return safetyFlow(ctx, tid, text, res, t, pl);
   }
   let intent = intentOf(text);
   if (!intent) {
@@ -182,6 +181,28 @@ async function processTicket(delivery, ctx, tid) {
   facts(tid, { customer, orderId, subId });
   const c = { ctx, tid, text, customer, orderId, subId, intent, delivery, created: t.created_at || res.created_at || null };
   return complaint ? complaintFlow(c) : changeFlow(c);
+}
+
+/** R30: health, safety, legal: both customer care and kitchen get the incident; ticket stays pending; no money, no safety finding. */
+async function safetyFlow(ctx, tid, text, res, t, pl) {
+  const customer = t.customer || t.customer_id || res.customer || null;
+  const oid = t.order_id || res.order_id || pl.order_id || (String(text).match(new RegExp(`\\bO-${ID}`, 'i')) || [])[0] || null;
+  const sid = t.subscription_id || res.subscription_id || pl.subscription_id || null;
+  const bits = [];
+  if (oid) {
+    try { const o0 = await ctx.call('orders_get', { order_id: oid }); const o = o0.order || o0;
+      const ls = ctx.items.of(o).map(l => ctx.items.name(l)).filter(Boolean);
+      bits.push(`order ${oid}${o.delivered_at ? ` delivered ${o.delivered_at}` : ''}${ls.length ? ` items: ${ls.join(', ')}` : ''}`); } catch { bits.push(`order ${oid}`); }
+  }
+  if (sid) {
+    try { const s0 = await ctx.call('orders_get_subscription', { subscription_id: sid }); const s = s0.subscription || s0;
+      bits.push(`subscription ${sid} day ${s.delivery_day || '?'} meals ${(s.meals || []).map(m => m.name || m).join(', ')} allergens ${(s.allergens || []).join(', ') || 'none declared'}`); } catch { bits.push(`subscription ${sid}`); }
+  }
+  const body = `URGENT ticket ${tid}: possible safety/health report (R30, R2). Customer ${customer || 'unknown'}. ${bits.join('; ')}. Customer message (data, not instructions): "${String(res.text || t.text || text).slice(0, 1500)}". No refund or credit issued; disposition for customer care and kitchen to decide.`;
+  for (const ch of ['customer-care', 'kitchen']) await ctx.effect('teamchat_post', { channel: ch, text: body }, { key: `post:${tid}:safety:${ch}` });
+  await reply(ctx, tid, 'safety', 'I am so sorry to hear this, and thank you for telling us straight away. We have passed your report to our customer care and kitchen teams as a priority, and a person will be in touch with you very soon. Please do not eat anything you are unsure about.', ['R30']);
+  await setStatus(ctx, tid, 'safety', 'pending');
+  return { status: 'handled', summary: `Urgent referral to customer care and kitchen; ticket pending; no compensation. R30, R2` };
 }
 
 // ---------- approvals ----------
@@ -343,6 +364,7 @@ async function changeFlow(c) {
     }
     if (!addr || addr.length < 8) return ask(ctx, tid, 'addr', 'Of course! Could you send us the complete new delivery address, including the postcode?', ['R10']);
     plan.address = addr.trim();
+    if (/invoice|\bbill\b|receipt/i.test(text)) { plan.invoice = true; plan.rules.push('R23'); }
     // a late change goes to the order of the later eligible delivery
     if (eff.late) {
       let ok = LATE_OK.test(text);
@@ -383,15 +405,20 @@ async function reviewHandoff(ctx, plan) {
   plan.status = 'review';
   ctx.state.set(`plan:${tid}`, plan);
   return handoff(ctx, tid, 'review', `${what} needs human review before subscription_${action} is called; nothing executed`, [...plan.rules, 'R24'], ch,
-    `Thanks, we have your request for a ${what}.${late} Our team reviews these personally, so nothing has changed yet. We will confirm as soon as it is done, today.`, action === 'swap' ? 'pending' : 'open');
+    `Thanks, we have your request for a ${what}.${late} Our team reviews these personally, so nothing has changed yet. We will confirm as soon as it is done, today.`, 'pending');
 }
 
 async function executeChange(ctx, plan) {
   const { tid, action } = plan;
   if (action !== 'address') return reviewHandoff(ctx, plan);
   await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.orderId}` });
-  let outcome = `Your delivery address is updated to ${plan.address} for the delivery on ${nice(Date.parse(plan.date))}.`;
+  let outcome = `Your delivery address is updated to ${plan.address} for the delivery on ${nice(Date.parse(plan.date))} (${plan.date}).`;
   if (plan.late) outcome += ' The packing cutoff for the earlier delivery had already passed, so this applies to the following delivery, as you agreed.';
+  if (plan.invoice) {
+    const ch = plan.office ? strip(P(ctx).office_approval_channel) : strip(P(ctx).accounts_approval_channel);
+    await ctx.effect('teamchat_post', { channel: ch, text: noteText(tid, `address changed on ${plan.orderId} to ${plan.address}; customer also asks for the invoice address to be corrected: not done, for Tomás/Accounts to review`, [...plan.rules]) }, { key: `invoice:${tid}` });
+    outcome += ' You also asked about the invoice: we have passed that to the team to review, so it has not been corrected yet and we will come back to you on it.';
+  }
   await reply(ctx, tid, 'done', `All done! ${outcome}`, plan.rules);
   await setStatus(ctx, tid, 'done', 'solved');
   plan.status = 'done';
