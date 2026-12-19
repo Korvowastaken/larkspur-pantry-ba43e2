@@ -80,7 +80,7 @@ function intentOf(t) {
   if (/\bswap|substitut|replace (the|my)|change (the|my) meal|instead of|\b(change|switch) (the|my) [^.?!]{1,40}? to (the|a|an)\b/.test(t)) return 'swap';
   if (/spoil|spoilt|rotten|\boff\b|mou?ldy|gone bad|smell|sour|expired/.test(t)) return 'spoiled';
   if (/damag|broken|crushed|leak|smash|spill/.test(t)) return 'damaged';
-  if (/missing|not in (the|my) box|no \w+ in|without|didn'?t (get|come|receive)|never (got|came|arrived)|forgot|left out|short/.test(t)) return 'missing';
+  if (/missing|not in (the|my) box|no \w+ in|(?:had|came with|arrived with|with|has|have|got) no\b|\bnot (?:one|any) \w+ (?:in|came)|lacking|without|didn'?t (get|come|receive)|never (got|came|arrived)|forgot|left out|short/.test(t)) return 'missing';
   return null;
 }
 
@@ -108,11 +108,27 @@ async function reply(ctx, tid, tag, body, rules) {
   try { await ctx.effect('helpdesk_reply', { ticket_id: tid, text }, { key: `reply:${tid}:${tag}` }); } catch (e) { if (e.attemptsExhausted) throw e; ctx.log('reply.failed', { tid, msg: String(e.message) }); }
 }
 const setStatus = (ctx, tid, tag, status) => ctx.effect('helpdesk_set_status', { ticket_id: tid, status }, { key: `status:${tid}:${tag}` });
-async function handoff(ctx, tid, tag, why, rules, channel, customerText) {
+const FACTS = new Map();
+const facts = (tid, o) => { if (o) FACTS.set(tid, { ...(FACTS.get(tid) || {}), ...o }); return FACTS.get(tid) || {}; };
+const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const DAYNAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const nice = ms => { const d = new Date(ms); return `${DAYNAMES[d.getUTCDay()]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()][0].toUpperCase()}${MONTHS[d.getUTCMonth()].slice(1)} ${d.getUTCFullYear()}`; };
+function noteText(tid, why, rules) {
+  const f = facts(tid);
+  const bits = [`Ticket ${tid}: ${why}`];
+  if (f.customer) bits.push(`customer ${f.customer}`);
+  if (f.orderId) bits.push(`order ${f.orderId}`);
+  if (f.subId) bits.push(`subscription ${f.subId}`);
+  if (f.delivery) bits.push(`delivery ${f.delivery}`);
+  if (f.amount) bits.push(`amount ${f.amount}`);
+  bits.push(`rules ${rules.join(', ')}`);
+  return bits.join(' | ');
+}
+async function handoff(ctx, tid, tag, why, rules, channel, customerText, status) {
   const ch = channel || 'customer-care';
-  await ctx.effect('teamchat_post', { channel: ch, text: `Ticket ${tid}: ${why} [${rules.join(', ')}]` }, { key: `post:${tid}:${tag}` });
+  await ctx.effect('teamchat_post', { channel: ch, text: noteText(tid, why, rules) }, { key: `post:${tid}:${tag}` });
   await reply(ctx, tid, tag, customerText || 'Thanks for your message. A member of our team is looking at this personally and will come back to you today.', rules);
-  await setStatus(ctx, tid, tag, 'open');
+  await setStatus(ctx, tid, tag, status || 'open');
   return { status: 'handled', summary: `Handed to a person (${ch}): ${why}. ${rules.join(', ')}` };
 }
 async function ask(ctx, tid, tag, question, rules) {
@@ -161,8 +177,9 @@ async function processTicket(delivery, ctx, tid) {
 
   const idm = re => (text.match(re) || [])[0] || null;
   const orderId = t.order_id || res.order_id || pl.order_id || idm(new RegExp(`\\bO-${ID}`, 'i'));
-  const subId = t.subscription_id || res.subscription_id || pl.subscription_id || idm(/\b(?:SUB|S)-\w+\b/);
+  const subId = t.subscription_id || res.subscription_id || pl.subscription_id || (text.match(/subscription\s*(?:id|number|no\.?|#)?\s*[:#]?\s*([A-Za-z]{0,4}-?\d[\w-]*)/i) || [])[1] || idm(/\b(?:SUB|S)-?\d[\w-]*\b/);
   const complaint = ['missing', 'spoiled', 'damaged'].includes(intent);
+  facts(tid, { customer, orderId, subId });
   const c = { ctx, tid, text, customer, orderId, subId, intent, delivery, created: t.created_at || res.created_at || null };
   return complaint ? complaintFlow(c) : changeFlow(c);
 }
@@ -195,6 +212,16 @@ function wantList(ctx, { office, amountCents, money }) {
   return w;
 }
 const plan_isRefund = m => m === 'refund';
+const LATE_OK = /too late|missed|left it|past the cut|following|next (week|tuesday|wednesday|thursday|friday|saturday|monday|sunday|box|delivery)|later (one|delivery|box)|fine with me|that'?s fine|that is fine|happy (with|for|to)|go ahead|either way/i;
+function requestedDate(text, nowMs) {
+  const m = String(text).match(new RegExp(`(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTHS.join('|')})(?:\\s+(\\d{4}))?`, 'i'));
+  if (!m) return null;
+  const now = new Date(nowMs);
+  let y = m[3] ? +m[3] : now.getUTCFullYear();
+  let d = Date.UTC(y, MONTHS.indexOf(m[2].toLowerCase()), +m[1]);
+  if (!m[3] && d < Math.floor(nowMs / DAY) * DAY) d = Date.UTC(y + 1, MONTHS.indexOf(m[2].toLowerCase()), +m[1]);
+  return d < Math.floor(nowMs / DAY) * DAY ? null : d;
+}
 const isOffice = (ctx, customer) => !!customer && String(customer).startsWith(P(ctx).office_customer_prefix);
 
 // ---------- changes: skip / pause / cancel / address / swap ----------
@@ -203,7 +230,7 @@ async function changeFlow(c) {
   const p = P(ctx);
   const tz = p.kitchen_timezone;
   const nowMs = local(ctx.now, tz);
-  const rulesBase = { skip: ['R7', 'R5'], pause: ['R8', 'R5'], cancel: ['R9'], swap: ['R12', 'R11', 'R5'], address: ['R10', 'R5'] }[intent];
+  const rulesBase = { skip: ['R7', 'R5', 'R6'], pause: ['R8', 'R5', 'R6'], cancel: ['R9'], swap: ['R12', 'R11', 'R5', 'R6'], address: ['R10', 'R5', 'R6'] }[intent];
   let rec, sub = null, order = null;
   if (intent === 'address') {
     let oid = orderId;
@@ -252,7 +279,7 @@ async function changeFlow(c) {
       await setStatus(ctx, tid, 'allergen', 'solved');
       return { status: 'handled', summary: `Swap refused: ${hit} is a declared allergen. R11, R12` };
     }
-    if (!mAll) return handoff(ctx, tid, 'kitchen-review', `swap to "${meal}": ingredients/availability unknown, kitchen review`, ['R12', 'R11'], 'kitchen', 'Thanks! We are checking that meal is available and safe for you with our kitchen and will confirm today. Nothing changes until then.');
+    if (!mAll) return handoff(ctx, tid, 'kitchen-review', `swap to "${meal}": ingredients/availability unknown, kitchen review`, ['R12', 'R11', 'R24'], 'kitchen', 'Thanks! We are checking that meal is available and safe for you with our kitchen and will confirm today. Nothing changes until then.', 'pending');
     c.meal = meal;
   }
 
@@ -275,11 +302,24 @@ async function changeFlow(c) {
   const cutStr = cuts[dn] || polCut[dn] || null;
   if (!cutStr) return handoff(ctx, tid, 'nocutoff', `no packing cutoff established for ${dn}`, ['R6'], 'kitchen');
   if (cuts[dn] && polCut[dn] && !sameCut(cuts[dn], polCut[dn])) return handoff(ctx, tid, 'cutoff-mismatch', `kitchen cutoff "${cuts[dn]}" disagrees with policy "${polCut[dn]}"`, ['R6'], 'kitchen');
+  if (intent !== 'address') {
+    const asked = requestedDate(text, nowMs);
+    if (asked != null) {
+      if (dayOf(asked) !== dn) return handoff(ctx, tid, 'daymismatch', `requested date ${isoDay(asked)} is not a ${dn} delivery day of the subscription`, ['R2', 'R6', ...rulesBase], 'customer-care');
+      baseMs = asked;
+    } else if (/next week/i.test(text)) {
+      let d = Math.floor(nowMs / DAY) * DAY;
+      while (dayOf(d) !== dn) d += DAY;
+      if (isoWeek(d) === isoWeek(nowMs)) d += 7 * DAY;
+      baseMs = d;
+    }
+  }
   const eff = eligibleDelivery(receipt, dn, cutStr, p.late_change_week_offset, baseMs);
+  facts(tid, { delivery: eff ? `${nice(eff.date)} (${isoWeek(eff.date)})${eff.late ? ', after cutoff' : ''}` : null });
   c.dn = dn;
   const effWeek = eff ? isoWeek(eff.date) : null;
   const effDate = eff ? isoDay(eff.date) : null;
-  const plan = { tid, action: intent, meal: c.meal, subId, orderId: c.orderId, customer: who, office, rules: rulesBase.slice(), week: effWeek, date: effDate, late: eff.late, dn: c.dn, status: 'new' };
+  const plan = { tid, action: intent, meal: c.meal, subId, orderId: c.orderId, customer: who, office, rules: rulesBase.slice(), week: effWeek, date: effDate, late: eff.late, dn: c.dn, status: 'new', targetCutMs: eff.cutMs + (eff.late ? p.late_change_week_offset * 7 * DAY : 0), baseMs: baseMs };
   if (office) plan.rules.push('R22');
 
   if (intent === 'pause') {
@@ -305,6 +345,11 @@ async function changeFlow(c) {
     plan.address = addr.trim();
     // a late change goes to the order of the later eligible delivery
     if (eff.late) {
+      let ok = LATE_OK.test(text);
+      if (!ok) { const r = await rd(ctx, { text, schema: { type: 'object', properties: { accepts_later_delivery: { type: ['boolean', 'null'] } } }, instructions: 'Does the customer say they are happy for the change to apply to a later delivery if the first one is too late?' }); ok = !!(r && r.accepts_later_delivery === true); }
+      if (!ok) return ask(ctx, tid, 'late-consent', `Thanks! The packing cutoff for ${nice(eff.date - p.late_change_week_offset * 7 * DAY)} has already passed, so the new address could only apply from ${nice(eff.date)}. Shall we update that delivery instead?`, ['R5', 'R6', 'R10']);
+    }
+    if (eff.late) {
       const s = await ctx.call('orders_search', { customer: who });
       const ids = new Set((s.order_ids || s.orders || []).map(x => x.order_id || x.id || x));
       for (const m of text.match(new RegExp(`\\bO-${ID}`, 'gi')) || []) ids.add(m);
@@ -323,40 +368,35 @@ async function changeFlow(c) {
     }
   }
   const wants = office ? wantList(ctx, { office: true, amountCents: 0, money: null }) : [];
+  if (!wants.length && intent !== 'address') return reviewHandoff(ctx, plan);
   if (wants.length) { plan.waitText = 'As this is an office account, it needs a quick sign-off first.'; return needApprovals(ctx, plan, wants); }
   return executeChange(ctx, plan);
 }
 
+/** R24: subscription skip/pause/swap need a human review and no review mechanism is confirmed: hand to a person, change nothing. */
+async function reviewHandoff(ctx, plan) {
+  const { tid, action } = plan;
+  const when = plan.date ? `${nice(Date.parse(plan.date))} (week ${plan.week})` : 'the next eligible delivery';
+  const what = action === 'skip' ? `skip of the ${when} box` : action === 'pause' ? `pause from ${when} until week ${plan.until}` : `swap to ${plan.meal} from the ${when} box`;
+  const late = plan.late ? ' The packing cutoff for the earlier delivery has passed, so it would apply to this later delivery.' : '';
+  const ch = action === 'swap' ? 'kitchen' : 'customer-care';
+  plan.status = 'review';
+  ctx.state.set(`plan:${tid}`, plan);
+  return handoff(ctx, tid, 'review', `${what} needs human review before subscription_${action} is called; nothing executed`, [...plan.rules, 'R24'], ch,
+    `Thanks, we have your request for a ${what}.${late} Our team reviews these personally, so nothing has changed yet. We will confirm as soon as it is done, today.`, action === 'swap' ? 'pending' : 'open');
+}
+
 async function executeChange(ctx, plan) {
   const { tid, action } = plan;
-  const nowMs = local(ctx.now, P(ctx).kitchen_timezone);
-  const k = (s) => `${s}:${plan.subId || plan.orderId}:${plan.week || plan.until || 'x'}`;
-  let outcome;
-  if (action === 'skip') {
-    await ctx.effect('subscription_skip', { subscription_id: plan.subId, week: plan.week }, { key: `skip:${plan.subId}:${plan.week}` });
-    await record(ctx, 'skip', plan.dn, nowMs);
-    outcome = `Your box for ${plan.date} (week ${plan.week}) is skipped. Your deliveries carry on as normal after that.`;
-  } else if (action === 'pause') {
-    await ctx.effect('subscription_pause', { subscription_id: plan.subId, until_week: plan.until }, { key: `pause:${plan.subId}:${plan.until}` });
-    await record(ctx, 'pause', plan.dn, nowMs);
-    outcome = `Your subscription is paused from ${plan.date} and will resume in week ${plan.until}.`;
-  } else if (action === 'cancel') {
-    await ctx.effect('subscription_cancel', { subscription_id: plan.subId }, { key: `cancel:${plan.subId}` });
-    outcome = 'Your subscription is cancelled. No fee or refund is applied by this request.';
-  } else if (action === 'swap') {
-    await ctx.effect('subscription_swap', { subscription_id: plan.subId, meal: plan.meal }, { key: `swap:${plan.subId}:${plan.meal}` });
-    await record(ctx, 'swap', plan.dn, nowMs);
-    outcome = `Your meal is swapped to ${plan.meal} in your next box (${plan.date}).`;
-  } else if (action === 'address') {
-    await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.orderId}` });
-    outcome = `Your delivery address is updated to ${plan.address} for the delivery on ${plan.date}.`;
-  }
-  if (plan.late && action !== 'cancel') outcome += ' The packing cutoff for the earlier delivery had already passed, so this applies to the following delivery.';
+  if (action !== 'address') return reviewHandoff(ctx, plan);
+  await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.orderId}` });
+  let outcome = `Your delivery address is updated to ${plan.address} for the delivery on ${nice(Date.parse(plan.date))}.`;
+  if (plan.late) outcome += ' The packing cutoff for the earlier delivery had already passed, so this applies to the following delivery, as you agreed.';
   await reply(ctx, tid, 'done', `All done! ${outcome}`, plan.rules);
   await setStatus(ctx, tid, 'done', 'solved');
   plan.status = 'done';
   ctx.state.set(`plan:${tid}`, plan);
-  return { status: 'handled', summary: `${action} done for ${plan.subId || plan.orderId} (${plan.week || ''}). ${plan.rules.join(', ')}` };
+  return { status: 'handled', summary: `address changed on ${plan.orderId} for ${plan.date}. ${plan.rules.join(', ')}` };
 }
 
 // ---------- complaints ----------
@@ -372,6 +412,13 @@ async function complaintFlow(c) {
   const owner = order.customer || order.customer_id;
   if (customer && owner && String(owner) !== String(customer)) return handoff(ctx, tid, 'owner', 'ticket customer does not own the order', ['R1'], 'customer-care');
   const who = owner || customer;
+  const bits = [];
+  const sm = text.match(/(?:refund|credit|[£€$])\s*(\d+(?:[.,]\d{1,2})?)|(\d+[.,]\d{2})/i);
+  if (sm) bits.push(`customer asks ${ctx.money.fmt(ctx.money.toCents(Number((sm[1] || sm[2]).replace(',', '.'))))}`);
+  const ls = ctx.items.of(order).filter(l => ctx.items.price(l) != null);
+  if (ls.length) bits.push('order lines ' + ls.map(l => `${ctx.items.name(l)} ${ctx.money.fmt(ctx.money.fromWorld(ctx.items.price(l)))}`).join(', '));
+  if (order.total != null) bits.push(`order total ${ctx.money.fmt(ctx.money.fromWorld(order.total))}`);
+  facts(tid, { orderId: oid, customer: who, amount: bits.join('; ') || null });
 
   // R3/R4 duplicates: earlier ticket from same customer, same order and same complaint kind
   let contactMs = ctx.now;
@@ -494,7 +541,13 @@ async function onApproval(delivery, ctx) {
   const plan = ctx.state.get(`plan:${tid}`);
   if (!plan) return { status: 'rejected', summary: `approval ${id} not correlated with a stored request (R25)` };
   return ctx.lock(`ticket:${tid}`, async () => {
-    const approved = /^approved?$/i.test(String(dec.approval.decision || pl.decision));
+    let verified = null;
+    try { const g = await ctx.call('teamchat_get_approval', { approval_id: id }); const a = g.approval || g; verified = String(a.status || a.decision || '').toLowerCase() || null; } catch { verified = null; }
+    if (verified === 'pending') return { status: 'deferred', summary: `Approval ${id} is still pending in team chat; nothing executed. R25` };
+    const approved = /^approved?$/i.test(String(dec.approval.decision || pl.decision)) && (!verified || /^approved?$/.test(verified));
+    if (verified && /^(approved?|rejected?)$/.test(verified) && /^approved?$/.test(verified) !== /^approved?$/i.test(String(pl.decision))) {
+      return handoff(ctx, tid, 'approval-mismatch', `approval ${id}: event says ${pl.decision} but team chat says ${verified}`, ['R25', ...plan.rules], 'customer-care');
+    }
     if (!approved) {
       plan.status = 'rejected';
       ctx.state.set(`plan:${tid}`, plan);
@@ -505,6 +558,10 @@ async function onApproval(delivery, ctx) {
     const all = plan.approvals.every(a => /^approved?$/i.test(String(ctx.approvals.get(a.id)?.decision || '')));
     if (!all) return { status: 'deferred', summary: `Approval ${id} recorded; waiting for the other approval. R22, R25` };
     if (plan.status === 'done' || plan.status === 'awaiting') return { status: 'handled', summary: 'already executed (R27)' };
+    if (plan.targetCutMs && local(ctx.now, P(ctx).kitchen_timezone) > plan.targetCutMs) {
+      return handoff(ctx, tid, 'closed-run', `approval arrived after the packing cutoff for ${plan.date}; kitchen review, nothing executed`, ['R6', 'R25', ...plan.rules], 'kitchen',
+        'Thanks for your patience. Approval came through after the packing cutoff, so our kitchen team is checking the right delivery for this change and will confirm today. Nothing has changed yet.');
+    }
     if (plan.action === 'refund' || plan.action === 'credit') return executeMoney(ctx, plan);
     return executeChange(ctx, plan);
   });

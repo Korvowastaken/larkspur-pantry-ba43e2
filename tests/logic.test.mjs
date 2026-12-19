@@ -13,8 +13,9 @@ test('skip happy path', async () => {
   });
   const { outputs } = await runApp({ policy, logic: { handle }, world, deliveries: [{ kind: 'ticket.created', virtual_now: '2026-12-14T09:00:00Z', payload: { ticket_id: 'T1', order_id: null } }] });
   assert.equal(outputs[0].status, 'handled');
-  assert.ok(world.effects.some(e => e.tool === 'subscription_skip'));
-  assert.ok(world.effects.some(e => e.tool === 'helpdesk_set_status' && e.args.status === 'solved'));
+  // R24: no confirmed review mechanism, so the skip goes to a person and is not executed
+  assert.ok(!world.effects.some(e => e.tool === 'subscription_skip'));
+  assert.ok(world.effects.some(e => e.tool === 'teamchat_post' && /R7/.test(e.args.text)));
 });
 
 test('unknown kind rejected', async () => {
@@ -92,4 +93,45 @@ test('timely missing item without item prices goes to Accounts, no money', async
   await run(w, '2026-07-20T11:00:00Z');
   assert.ok(!w.effects.some(e => e.tool === 'payments_refund'));
   assert.ok(w.effects.some(e => e.tool === 'teamchat_post'));
+});
+
+test('skip names the requested Friday week and goes to review', async () => {
+  const w = fakeWorld({
+    helpdesk_get_ticket: () => ({ ticket_id: 'T', ticket: { customer: 'e@x' }, text: 'Could you leave out my Friday 8 January 2027 box? I skip that weekend. My subscription is S-701.', replies: 0, merged_into: null }),
+    orders_get_subscription: () => ({ customer: 'e@x', status: 'active', delivery_day: 'Friday', allergens: [], meals: [] }),
+    kitchen_get_cutoffs: () => ({ tz: 'Europe/Dublin', cutoffs: { Friday: { day: 'Wednesday', time: '12:00' } } }),
+  });
+  const { outputs } = await run(w, '2027-01-04T09:00:00Z');
+  assert.equal(outputs[0].status, 'handled');
+  assert.ok(!w.effects.some(e => e.tool === 'subscription_skip'));
+  assert.ok(w.effects.some(e => e.tool === 'teamchat_post' && /2027-W01/.test(e.args.text)));
+});
+
+test('unknown-ingredient swap goes to kitchen review and stays pending', async () => {
+  const w = fakeWorld({
+    helpdesk_get_ticket: () => ({ ticket_id: 'T', ticket: { customer: 'c@x', order_id: 'O12' }, text: 'Any chance I could have the mushroom risotto instead of the pasta in my next box? Subscription S12.', replies: 0, merged_into: null }),
+    orders_get_subscription: () => ({ customer: 'c@x', status: 'active', delivery_day: 'Wednesday', allergens: ['milk'], meals: ['Pasta'] }),
+    kitchen_get_cutoffs: kitchen,
+  });
+  await run(w, '2026-12-20T10:00:00Z');
+  assert.ok(!w.effects.some(e => e.tool === 'subscription_swap'));
+  assert.ok(w.effects.some(e => e.tool === 'teamchat_post' && e.args.channel === 'kitchen'));
+  assert.ok(w.effects.some(e => e.tool === 'helpdesk_set_status' && e.args.status === 'pending'));
+});
+
+test('office address change: approval, verified decision, change once', async () => {
+  const w = fakeWorld({
+    helpdesk_get_ticket: () => ({ ticket_id: 'O-222', ticket: { customer: 'office-cedar', order_id: 'O-222' }, text: 'Could the 23 December box come to 27 Willow Lane, Dublin 8, D08 X2Y3 instead?', replies: 0, merged_into: null }),
+    orders_get: () => ({ customer: 'office-cedar', delivered_at: '2026-12-23T10:00:00', tz: 'Europe/Dublin', address: 'old' }),
+    kitchen_get_cutoffs: () => ({ tz: 'Europe/Dublin', cutoffs: { Wednesday: { day: 'Tuesday', time: '12:00' } } }),
+    teamchat_request_approval: () => ({ approval_id: 'AP-1' }),
+    teamchat_get_approval: () => ({ approval_id: 'AP-1', status: 'approved' }),
+  });
+  const dec = (ev, t) => ({ kind: 'approval.decided', virtual_now: t, payload: { approval_id: 'AP-1', subject: 'O-222', amount: 0, decision: 'approved', by: 'Tomás', event_id: ev } });
+  const { outputs } = await runApp({ policy, logic: { handle }, world: w, deliveries: [
+    { kind: 'ticket.created', virtual_now: '2026-12-21T09:00:00Z', payload: { ticket_id: 'O-222', order_id: 'O-222' } },
+    dec('E1', '2026-12-21T10:00:00Z'), dec('E2', '2026-12-21T10:01:00Z')] });
+  assert.equal(outputs[0].status, 'deferred');
+  assert.equal(w.effects.filter(e => e.tool === 'orders_update_address').length, 1);
+  assert.equal(w.effects.filter(e => e.tool === 'helpdesk_reply' && /updated/.test(e.args.text)).length, 1);
 });

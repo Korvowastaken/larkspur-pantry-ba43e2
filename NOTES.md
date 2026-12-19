@@ -1,7 +1,9 @@
-- Wrote app/logic.mjs (all four kinds + schedule.*) and tests/logic.test.mjs (3 tests pass; run `node --test tests/logic.test.mjs`).
-- Hand-offs first (health/legal/fraud), then cutoffs (Dublin time, kitchen_get_cutoffs vs policy), then actions.
-- Office customers (prefix office-) need Tomás approval; refunds >= limit need Accounts; credits need Accounts review (R24). Plans stored in state `plan:<ticket>`.
-- Refund goes pending until refund.settled (state `refund:<order>`), then reply + solved.
-- Packing report built from state `acts` (recorded on successful skip/pause/swap).
-- Untested/guessed: world record shapes (order delivery date for late address changes, item prices via ctx.items, payments_get `remaining`), the helpdesk has no note tool so notes go to teamchat_post/replies.
-- Open: non-office skip/pause/cancel/swap execute without separate human review (no approver named in R24); no retry-limit logic.
+- Fixed subscription id parsing ("S11", "subscription S12" without a hyphen): swaps/skips were asking for the id.
+- Skip/pause/swap/cancel never call the subscription tools: R24 review has no confirmed mechanism, so they go to customer-care (swap: kitchen, ticket pending) with a note and a customer reply. Office accounts get Tomás's approval first, then the same review hand-off.
+- Skip reads an explicit requested date ("Friday 8 January 2027") and "next week"; effective week is in the note and reply.
+- Address changes: R6 added to rule ids; a late change asks for consent unless the text agrees to the later delivery (regex, then ctx.read).
+- approval.decided now verifies via teamchat_get_approval (pending stays deferred, mismatch -> hand-off) and rechecks the cutoff before executing.
+- Hand-off notes (teamchat_post) now carry customer, order, subscription, delivery, amounts and rule ids.
+- "had no cheese"-style wording now reads as a missing item.
+- Open: packing report stays empty because no skip/pause/swap is executed; unclear what the checks wanted for R5-01/02 (no visible defect found, only R6 id and date wording added).
+- Open: R13-02/R17-01 Accounts referral is a teamchat_post (not an approval request); no retry-limit logic.
