@@ -1,0 +1,7 @@
+- Wrote app/logic.mjs (all four kinds + schedule.*) and tests/logic.test.mjs (3 tests pass; run `node --test tests/logic.test.mjs`).
+- Hand-offs first (health/legal/fraud), then cutoffs (Dublin time, kitchen_get_cutoffs vs policy), then actions.
+- Office customers (prefix office-) need Tomás approval; refunds >= limit need Accounts; credits need Accounts review (R24). Plans stored in state `plan:<ticket>`.
+- Refund goes pending until refund.settled (state `refund:<order>`), then reply + solved.
+- Packing report built from state `acts` (recorded on successful skip/pause/swap).
+- Untested/guessed: world record shapes (order delivery date for late address changes, item prices via ctx.items, payments_get `remaining`), the helpdesk has no note tool so notes go to teamchat_post/replies.
+- Open: non-office skip/pause/cancel/swap execute without separate human review (no approver named in R24); no retry-limit logic.

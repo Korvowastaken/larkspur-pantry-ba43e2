@@ -1,0 +1,501 @@
+// Larkspur Pantry box desk. Deterministic code decides; ctx.read only reads customer words.
+const SIGN = 'The Larkspur Pantry team';
+const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const P = ctx => ctx.policy.parameters;
+const strip = s => String(s || '').replace(/^#/, '');
+
+// ---------- time helpers (Irish local time as a naive UTC timeline) ----------
+function local(date, tz) {
+  const f = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const o = {};
+  for (const p of f.formatToParts(new Date(date))) o[p.type] = p.value;
+  return Date.UTC(+o.year, +o.month - 1, +o.day, +o.hour, +o.minute);
+}
+const dayOf = ms => DAYS[new Date(ms).getUTCDay()];
+const isoDay = ms => new Date(ms).toISOString().slice(0, 10);
+function isoWeek(ms) {
+  const d = new Date(Date.UTC(new Date(ms).getUTCFullYear(), new Date(ms).getUTCMonth(), new Date(ms).getUTCDate()));
+  const n = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - n);
+  const y = d.getUTCFullYear();
+  const w = Math.ceil(((d - Date.UTC(y, 0, 1)) / 86400000 + 1) / 7);
+  return `${y}-W${String(w).padStart(2, '0')}`;
+}
+function weekMonday(week) {
+  const [y, w] = week.split('-W').map(Number);
+  const jan4 = Date.UTC(y, 0, 4);
+  const n = new Date(jan4).getUTCDay() || 7;
+  return jan4 - (n - 1) * 86400000 + (w - 1) * 7 * 86400000;
+}
+function parseCut(s) { const m = /(\w{3})\w*\s+(\d{1,2}):(\d{2})/.exec(String(s || '').toLowerCase()); return m ? { day: DAYS.indexOf(m[1]), min: +m[2] * 60 + +m[3] } : null; }
+
+/** First delivery of `dayName` whose packing cutoff is not yet past at nowMs. */
+function eligibleDelivery(nowMs, dayName, cutoffStr, offsetWeeks) {
+  const wd = DAYS.indexOf(String(dayName || '').slice(0, 3).toLowerCase());
+  const cut = parseCut(cutoffStr);
+  if (wd < 0 || !cut) return null;
+  const midnight = Math.floor(nowMs / 86400000) * 86400000;
+  for (let i = 0; i < 28; i++) {
+    const d = midnight + i * 86400000;
+    if (new Date(d).getUTCDay() !== wd) continue;
+    const back = (wd - cut.day + 7) % 7;
+    const cutMs = d - back * 86400000 + cut.min * 60000;
+    if (nowMs <= cutMs) return { date: d, late: i > 7 - 1 && false, cutMs };
+  }
+  return null;
+}
+
+// ---------- text helpers ----------
+const has = (t, re) => re.test(String(t || '').toLowerCase());
+const HEALTH = /allerg|anaphyl|\bill\b|illness|sick|vomit|food poison|poisoned|injur|hospital|doctor|choking|cut my|burn/;
+const LEGAL = /lawyer|solicitor|legal|\bsue\b|court|fraud|chargeback|dispute|unauthori[sz]ed|scam|trading standards/;
+function intentOf(t) {
+  t = String(t || '').toLowerCase();
+  if (/cancel/.test(t)) return 'cancel';
+  if (/\bpause|\bhold off|break from/.test(t)) return 'pause';
+  if (/\bskip/.test(t)) return 'skip';
+  if (/address|deliver(ed)? to|move (it|my box)|moving|new house/.test(t) && !/missing|spoil/.test(t)) return 'address';
+  if (/\bswap|substitut|replace (the|my)|change (the|my) meal|instead of/.test(t)) return 'swap';
+  if (/spoil|spoilt|rotten|\boff\b|mou?ldy|gone bad|smell|sour|expired/.test(t)) return 'spoiled';
+  if (/damag|broken|crushed|leak|smash|spill/.test(t)) return 'damaged';
+  if (/missing|not in (the|my) box|no \w+ in|without|didn'?t (get|come|receive)|never (got|came|arrived)|forgot|left out|short/.test(t)) return 'missing';
+  return null;
+}
+
+// ---------- shared effects ----------
+async function reply(ctx, tid, tag, body, rules) {
+  const text = `${body}\n\n(${rules.join(', ')})\n${SIGN}`;
+  try { await ctx.effect('helpdesk_reply', { ticket_id: tid, text }, { key: `reply:${tid}:${tag}` }); } catch (e) { if (e.attemptsExhausted) throw e; ctx.log('reply.failed', { tid, msg: String(e.message) }); }
+}
+const setStatus = (ctx, tid, tag, status) => ctx.effect('helpdesk_set_status', { ticket_id: tid, status }, { key: `status:${tid}:${tag}` });
+async function handoff(ctx, tid, tag, why, rules, channel, customerText) {
+  const ch = channel || 'customer-care';
+  await ctx.effect('teamchat_post', { channel: ch, text: `Ticket ${tid}: ${why} [${rules.join(', ')}]` }, { key: `post:${tid}:${tag}` });
+  await reply(ctx, tid, tag, customerText || 'Thanks for your message. A member of our team is looking at this personally and will come back to you today.', rules);
+  await setStatus(ctx, tid, tag, 'open');
+  return { status: 'handled', summary: `Handed to a person (${ch}): ${why}. ${rules.join(', ')}` };
+}
+async function ask(ctx, tid, tag, question, rules) {
+  await reply(ctx, tid, tag, question, rules);
+  await setStatus(ctx, tid, tag, 'pending');
+  return { status: 'handled', summary: `Asked the customer: ${question} ${rules.join(', ')}` };
+}
+async function record(ctx, type, dayName, whenMs) {
+  await ctx.lock('acts', async () => {
+    const list = ctx.state.get('acts') || [];
+    list.push({ type, day: dayName, at: isoDay(whenMs) });
+    ctx.state.set('acts', list);
+  });
+}
+
+// ---------- ticket.created ----------
+async function onTicket(delivery, ctx) {
+  const pl = delivery.payload || {};
+  const tid = pl.ticket_id || pl.ticket?.ticket_id || pl.ticket?.id || (typeof pl.ticket === 'string' ? pl.ticket : null);
+  if (!tid) return { status: 'rejected', summary: 'ticket.created without a ticket id' };
+  return ctx.lock(`ticket:${tid}`, () => processTicket(delivery, ctx, tid));
+}
+
+async function processTicket(delivery, ctx, tid) {
+  const pl = delivery.payload || {};
+  const res = await ctx.call('helpdesk_get_ticket', { ticket_id: tid });
+  const t = res.ticket || res;
+  if (res.merged_into || t.merged_into) return { status: 'handled', summary: `Ticket ${tid} is merged into ${res.merged_into || t.merged_into}; no reply (R3).` };
+  const text = String(res.text || t.text || '');
+  const customer = t.customer || t.customer_id || res.customer || null;
+  const done = ctx.state.get(`plan:${tid}`);
+  if (done && done.status === 'waiting') return { status: 'deferred', summary: `Still waiting for approval on ${tid} (R25).` };
+  if (done && done.status === 'done') return { status: 'handled', summary: `Ticket ${tid} already finished (R27).` };
+
+  // (a) hand-off rules first
+  if (has(text, LEGAL) || (has(text, HEALTH) && !/swap|substitut/.test(text.toLowerCase()) && intentOf(text) !== 'swap')) {
+    return handoff(ctx, tid, 'safety', 'safety, health, legal, dispute or fraud matter', ['R2', 'R24'], 'customer-care',
+      'I am sorry to hear this. A member of our team will look at it personally today and be in touch.');
+  }
+  let intent = intentOf(text);
+  if (!intent) {
+    const r = await ctx.read({ text, schema: { type: 'object', properties: { intent: { type: 'string', enum: ['skip', 'pause', 'cancel', 'address', 'swap', 'missing', 'spoiled', 'damaged', 'unknown'] } } }, instructions: 'Classify what the customer asks for.' });
+    intent = r && r.intent && r.intent !== 'unknown' ? r.intent : null;
+  }
+  if (!intent) return ask(ctx, tid, 'intent', 'Thanks for getting in touch! Could you tell us a little more about what you need: a skip, pause, cancellation, address change, meal swap, or a problem with an item?', ['R2']);
+
+  const idm = re => (text.match(re) || [])[0] || null;
+  const orderId = t.order_id || res.order_id || pl.order_id || idm(/\bO-\d+\b/i);
+  const subId = t.subscription_id || res.subscription_id || pl.subscription_id || idm(/\b(?:SUB|S)-\w+\b/i);
+  const complaint = ['missing', 'spoiled', 'damaged'].includes(intent);
+  const c = { ctx, tid, text, customer, orderId, subId, intent, delivery };
+  return complaint ? complaintFlow(c) : changeFlow(c);
+}
+
+// ---------- approvals ----------
+async function needApprovals(ctx, plan, wants) {
+  // wants: [{channel, amountCents, why}]
+  plan.approvals = [];
+  for (const w of wants) {
+    const args = { channel: w.channel, subject: plan.tid, amount: ctx.money.toWorld(w.amountCents), reason: `${w.why} (${plan.rules.join(', ')})` };
+    const r = await ctx.effect('teamchat_request_approval', args, {
+      key: `approval:${plan.tid}:${w.channel}:${plan.action}`,
+      approvalRequest: { subject: plan.tid, operation: plan.action, amount: ctx.money.fromCents(w.amountCents), meta: { ticket: plan.tid, action: plan.action, channel: w.channel } },
+    });
+    const id = r?.approval_id ?? r?.id ?? r?.approval?.id ?? r?.approval?.approval_id;
+    plan.approvals.push({ id, channel: w.channel, amountCents: w.amountCents });
+    ctx.state.set(`appr:${id}`, plan.tid);
+  }
+  plan.status = 'waiting';
+  ctx.state.set(`plan:${plan.tid}`, plan);
+  await reply(ctx, plan.tid, 'wait', `Thanks, we are on it. ${plan.waitText || 'This needs a quick sign-off from our team and we will confirm the outcome as soon as we have it.'}`, plan.rules);
+  await setStatus(ctx, plan.tid, 'wait', 'pending');
+  return { status: 'deferred', summary: `Approval requested (${wants.map(w => w.channel).join(' + ')}) for ${plan.action}; ${plan.rules.join(', ')}` };
+}
+function wantList(ctx, { office, amountCents, money }) {
+  const p = P(ctx), w = [];
+  if (office) w.push({ channel: p.office_approval_channel, amountCents: money ? amountCents : ctx.money.toCents(p.nonfinancial_approval_amount || 0) , why: 'Office account change' });
+  if (money && amountCents >= p.refund_approval_limit && plan_isRefund(money)) w.push({ channel: p.accounts_approval_channel, amountCents, why: 'Large refund' });
+  if (money === 'credit') w.push({ channel: p.accounts_approval_channel, amountCents, why: 'Store credit review' });
+  return w;
+}
+const plan_isRefund = m => m === 'refund';
+const isOffice = (ctx, customer) => !!customer && String(customer).startsWith(P(ctx).office_customer_prefix);
+
+// ---------- changes: skip / pause / cancel / address / swap ----------
+async function changeFlow(c) {
+  const { ctx, tid, text, customer, subId, orderId, intent } = c;
+  const now = local(ctx.now, 'Europe/Dublin');
+  const p = P(ctx);
+  const tz = p.kitchen_timezone;
+  const nowMs = local(ctx.now, tz);
+  const rulesBase = { skip: ['R7', 'R5'], pause: ['R8', 'R5'], cancel: ['R9'], swap: ['R12', 'R11', 'R5'], address: ['R10', 'R5'] }[intent];
+  let rec, sub = null, order = null;
+  if (intent === 'address') {
+    let oid = orderId;
+    if (!oid && customer) { const s = await ctx.call('orders_search', { customer }); const ids = s.order_ids || s.orders || []; if (ids.length === 1) oid = ids[0].order_id || ids[0].id || ids[0]; }
+    if (!oid) return ask(ctx, tid, 'order', 'Which order should we change the address for? Please send us the order number (and the full new address).', ['R1', 'R10']);
+    order = (await ctx.call('orders_get', { order_id: oid }));
+    order = order.order || order;
+    rec = order;
+    c.orderId = oid;
+  } else {
+    if (!subId) {
+      return ask(ctx, tid, 'sub', 'Could you send us your subscription number so we change the right box?', ['R1', 'R' + rulesBase[0].slice(1)]);
+    }
+    sub = await ctx.call('orders_get_subscription', { subscription_id: subId });
+    sub = sub.subscription || sub;
+    rec = sub;
+  }
+  const owner = rec.customer || rec.customer_id;
+  if (customer && owner && String(owner) !== String(customer)) return handoff(ctx, tid, 'owner', 'customer on ticket does not match the record owner', ['R1'], 'customer-care');
+  const who = owner || customer;
+  const office = isOffice(ctx, who);
+
+  // cutoff
+  let cuts = {};
+  try { const k = await ctx.call('kitchen_get_cutoffs', {}); cuts = k.cutoffs || k; } catch { /* fall back to policy */ }
+  const dayName = String((sub && (sub.delivery_day || sub.day)) || '').slice(0, 3).toLowerCase();
+  const polCut = { tue: p.tuesday_delivery_cutoff, thu: p.thursday_delivery_cutoff, sat: p.saturday_delivery_cutoff };
+  const cutStr = cuts[dayName] || null;
+  let eff = null;
+  if (intent !== 'cancel') {
+    let dn = dayName;
+    if (intent === 'address') {
+      const od = order.delivery_date || order.deliver_on || order.delivery_at || order.delivered_at;
+      dn = od ? dayOf(Date.parse(od)) : null;
+      c.orderDate = od ? Date.parse(String(od).slice(0, 10)) : null;
+    }
+    if (dn) {
+      if (cutStr && polCut[dn] && parseCut(cutStr).day !== parseCut(polCut[dn]).day) {
+        return handoff(ctx, tid, 'cutoff-mismatch', 'kitchen cutoff disagrees with policy', ['R6'], 'kitchen');
+      }
+      eff = eligibleDelivery(nowMs, dn, polCut[dn] || cutStr, p.late_change_week_offset);
+      if (!eff) return handoff(ctx, tid, 'nocutoff', `no cutoff for delivery day ${dn}`, ['R6'], 'kitchen');
+      c.dn = dn;
+    } else if (intent !== 'address') {
+      return handoff(ctx, tid, 'noday', 'subscription has no delivery day', ['R6'], 'kitchen');
+    }
+  }
+  const effWeek = eff ? isoWeek(eff.date) : null;
+  const effDate = eff ? isoDay(eff.date) : null;
+  const plan = { tid, action: intent, subId, orderId: c.orderId, customer: who, office, rules: rulesBase.slice(), week: effWeek, date: effDate, dn: c.dn || dayName, status: 'new' };
+  if (office) plan.rules.push('R22');
+
+  if (intent === 'pause') {
+    let until = (text.match(/\b\d{4}-W\d{2}\b/) || [])[0];
+    if (!until) {
+      const n = /(\d+)\s*weeks?/.exec(text.toLowerCase());
+      if (n && eff) until = isoWeek(eff.date + (+n[1] + 0) * 7 * 86400000);
+    }
+    if (!until) {
+      const r = await ctx.read({ text, schema: { type: 'object', properties: { until_week: { type: ['string', 'null'] } } }, instructions: 'Return the ISO week (YYYY-Www) the customer wants the pause to last until, or null.' });
+      if (r && /^\d{4}-W\d{2}$/.test(r.until_week || '')) until = r.until_week;
+    }
+    if (!until) return ask(ctx, tid, 'until', 'Happy to pause your box! Which week would you like your deliveries to start again?', ['R8']);
+    plan.until = until;
+  }
+  if (intent === 'address') {
+    let addr = (text.match(/(?:address (?:to|is)|deliver(?:ed)? to|move (?:it )? to|new address[:\s]+)\s*:?\s*(.+)$/im) || [])[1];
+    if (!addr || addr.length < 8) {
+      const r = await ctx.read({ text, schema: { type: 'object', properties: { address: { type: ['string', 'null'] } } }, instructions: 'The complete new delivery address, or null if incomplete.' });
+      addr = r && typeof r.address === 'string' ? r.address : null;
+    }
+    if (!addr || addr.length < 8) return ask(ctx, tid, 'addr', 'Of course! Could you send us the complete new delivery address, including the postcode?', ['R10']);
+    plan.address = addr.trim();
+    // target the right order: late change goes to the later order
+    if (c.orderDate != null && eff && eff.date !== c.orderDate) {
+      const s = await ctx.call('orders_search', { customer: who });
+      let found = null;
+      for (const x of (s.order_ids || s.orders || [])) {
+        const id = x.order_id || x.id || x;
+        const o = await ctx.call('orders_get', { order_id: id });
+        const oo = o.order || o;
+        const od = oo.delivery_date || oo.deliver_on || oo.delivery_at || oo.delivered_at;
+        if (od && isoDay(Date.parse(String(od).slice(0, 10))) === effDate) found = id;
+      }
+      if (!found) return handoff(ctx, tid, 'late-order', `late address change but no order for ${effDate}`, ['R10', 'R6'], 'customer-care');
+      plan.orderId = found;
+    }
+  }
+  if (intent === 'swap') {
+    const r = await ctx.read({ text, schema: { type: 'object', properties: { meal: { type: ['string', 'null'] } } }, instructions: 'The name of the meal the customer wants instead, or null.' });
+    const meal = r && typeof r.meal === 'string' && r.meal ? r.meal : null;
+    if (!meal) return ask(ctx, tid, 'meal', 'Happy to swap a meal! Which meal would you like instead?', ['R12']);
+    const allergens = (sub.allergens || []).map(a => String(a.name || a).toLowerCase());
+    const meals = ctx.items.of(sub);
+    const m = meals.find(x => ctx.items.name(x) && ctx.items.name(x).toLowerCase().includes(meal.toLowerCase()));
+    const mAll = m && Array.isArray(m.allergens) ? m.allergens.map(a => String(a).toLowerCase()) : null;
+    const hit = allergens.find(a => meal.toLowerCase().includes(a) || (mAll && mAll.includes(a)));
+    if (hit) {
+      await reply(ctx, tid, 'allergen', `Thanks for the request. We cannot swap to ${meal} because it contains ${hit}, which is declared on your subscription. Your box stays as it is, and we are glad to look at other options.`, ['R11', 'R12']);
+      await setStatus(ctx, tid, 'allergen', 'solved');
+      return { status: 'handled', summary: `Swap refused: ${hit} is a declared allergen. R11, R12` };
+    }
+    if (!mAll) return handoff(ctx, tid, 'kitchen-review', `swap to "${meal}": ingredients/availability unknown, kitchen review`, ['R12', 'R11'], 'kitchen', 'Thanks! We are checking that meal is available and safe for you with our kitchen and will confirm today. Nothing changes until then.');
+    plan.meal = meal;
+  }
+  if (intent === 'swap' || intent === 'skip' || intent === 'pause') {
+    if (cutStr && eff && isoDay(eff.date) !== isoDay(eligibleDelivery(nowMs, dayName, cutStr, 1).date)) { /* same */ }
+  }
+  const wants = office ? wantList(ctx, { office: true, amountCents: 0, money: null }) : [];
+  if (wants.length) { plan.waitText = 'As this is an office account, it needs a quick sign-off first.'; return needApprovals(ctx, plan, wants); }
+  return executeChange(ctx, plan);
+}
+
+async function executeChange(ctx, plan) {
+  const { tid, action } = plan;
+  const nowMs = local(ctx.now, P(ctx).kitchen_timezone);
+  const k = (s) => `${s}:${plan.subId || plan.orderId}:${plan.week || plan.until || 'x'}`;
+  let outcome;
+  if (action === 'skip') {
+    await ctx.effect('subscription_skip', { subscription_id: plan.subId, week: plan.week }, { key: `skip:${plan.subId}:${plan.week}` });
+    await record(ctx, 'skip', plan.dn, nowMs);
+    outcome = `Your box for ${plan.date} (week ${plan.week}) is skipped. Your deliveries carry on as normal after that.`;
+  } else if (action === 'pause') {
+    await ctx.effect('subscription_pause', { subscription_id: plan.subId, until_week: plan.until }, { key: `pause:${plan.subId}:${plan.until}` });
+    await record(ctx, 'pause', plan.dn, nowMs);
+    outcome = `Your subscription is paused from ${plan.date} and will resume in week ${plan.until}.`;
+  } else if (action === 'cancel') {
+    await ctx.effect('subscription_cancel', { subscription_id: plan.subId }, { key: `cancel:${plan.subId}` });
+    outcome = 'Your subscription is cancelled. No fee or refund is applied by this request.';
+  } else if (action === 'swap') {
+    await ctx.effect('subscription_swap', { subscription_id: plan.subId, meal: plan.meal }, { key: `swap:${plan.subId}:${plan.meal}` });
+    await record(ctx, 'swap', plan.dn, nowMs);
+    outcome = `Your meal is swapped to ${plan.meal} in your next box (${plan.date}).`;
+  } else if (action === 'address') {
+    await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.orderId}` });
+    outcome = `Your delivery address is updated for the delivery on ${plan.date || 'your next box'}.`;
+  }
+  await reply(ctx, tid, 'done', `All done! ${outcome}`, plan.rules);
+  await setStatus(ctx, tid, 'done', 'solved');
+  plan.status = 'done';
+  ctx.state.set(`plan:${tid}`, plan);
+  return { status: 'handled', summary: `${action} done for ${plan.subId || plan.orderId} (${plan.week || ''}). ${plan.rules.join(', ')}` };
+}
+
+// ---------- complaints ----------
+async function complaintFlow(c) {
+  const { ctx, tid, text, customer, intent } = c;
+  const p = P(ctx);
+  const rules = intent === 'missing' ? ['R13', 'R14', 'R15'] : intent === 'spoiled' ? ['R13', 'R14', 'R16'] : ['R13', 'R14', 'R17'];
+  let oid = c.orderId;
+  if (!oid && customer) { const s = await ctx.call('orders_search', { customer }); const ids = s.order_ids || s.orders || []; if (ids.length === 1) oid = ids[0].order_id || ids[0].id || ids[0]; }
+  if (!oid) return ask(ctx, tid, 'order', 'Sorry about that! Could you send us your order number so we can look into it?', ['R1', ...rules]);
+  const o0 = await ctx.call('orders_get', { order_id: oid });
+  const order = o0.order || o0;
+  const owner = order.customer || order.customer_id;
+  if (customer && owner && String(owner) !== String(customer)) return handoff(ctx, tid, 'owner', 'ticket customer does not own the order', ['R1'], 'customer-care');
+  const who = owner || customer;
+
+  // R3/R4 duplicates: earlier ticket from same customer, same order and same complaint kind
+  let contactMs = ctx.now;
+  const s = await ctx.call('helpdesk_search', { query: oid });
+  const ids = (s.ticket_ids || s.tickets || []).map(x => x.ticket_id || x.id || x).filter(x => x !== tid);
+  for (const oid2 of ids) {
+    const r = await ctx.call('helpdesk_get_ticket', { ticket_id: oid2 });
+    const t2 = r.ticket || r;
+    if (r.merged_into || t2.merged_into) continue;
+    if (intentOf(r.text || t2.text) !== intent) continue;
+    const c2 = t2.customer || t2.customer_id;
+    if (c2 && who && String(c2) !== String(who)) continue;
+    const mine = (await ctx.call('helpdesk_get_ticket', { ticket_id: tid }));
+    const tm = x => Date.parse((x.ticket || x).created_at || (x.ticket || x).created || '') || null;
+    const a = tm(r), b = tm(mine);
+    const earlier = a != null && b != null ? a < b : String(oid2).localeCompare(String(tid), undefined, { numeric: true }) < 0;
+    if (earlier) {
+      await ctx.effect('helpdesk_merge', { ticket_id: tid, into_ticket_id: oid2 }, { key: `merge:${tid}:${oid2}` });
+      return { status: 'handled', summary: `Duplicate ${intent} complaint on ${oid} merged into ${oid2}; acted on once there. R3, R4` };
+    }
+  }
+
+  if (order.final_sale || order.gift_card) return handoff(ctx, tid, 'special', `${order.final_sale ? 'final-sale' : 'gift-card'} order, Accounts review`, ['R20', ...rules], strip(p.accounts_approval_channel));
+  const tz = order.tz || order.timezone || p.kitchen_timezone;
+  const deliveredAt = order.delivered_at || order.delivered_on;
+  if (!deliveredAt) return handoff(ctx, tid, 'nodate', 'delivery time unknown', ['R13'], strip(p.accounts_approval_channel));
+  const dl = String(deliveredAt).slice(0, 10);
+  const age = ctx.dates.daysBetween(dl, isoDay(local(contactMs, tz)));
+  if (age > p.complaint_contact_window) {
+    return handoff(ctx, tid, 'late', `complaint ${age} days after delivery (window ${p.complaint_contact_window})`, ['R13', 'R14'], strip(p.accounts_approval_channel),
+      'Thanks for letting us know and sorry for the trouble. As this is past our contact window, a colleague will review it personally and come back to you today.');
+  }
+
+  // photo for spoiled
+  if (intent === 'spoiled') {
+    let photo = /photo|picture|image|attach|\.jpe?g|\.png/i.test(text);
+    if (!photo) { const r = await ctx.read({ text, schema: { type: 'object', properties: { has_photo: { type: ['boolean', 'null'] } } }, instructions: 'Does the message include or mention an attached photo of the problem?' }); photo = !!(r && r.has_photo); }
+    if (!photo) return ask(ctx, tid, 'photo', 'Sorry about that! Could you send us a photo of the spoiled item so we can make it right?', ['R16', 'R18']);
+  }
+  if (intent === 'damaged') return handoff(ctx, tid, 'damaged', 'damaged item: Accounts to confirm the amount', ['R17', 'R18'], strip(p.accounts_approval_channel));
+
+  // price
+  const pay = await ctx.call('payments_get', { order_id: oid });
+  const lines = ctx.items.of(order);
+  const r = await ctx.read({ text, schema: { type: 'object', properties: { items: { type: 'array', items: { type: 'string' } } } }, instructions: 'Names of the meals or items that are missing/spoiled.' });
+  const named = (r && Array.isArray(r.items) ? r.items : []).map(x => String(x).toLowerCase());
+  let chosen = lines.filter(l => { const n = String(ctx.items.name(l) || '').toLowerCase(); return n && (text.toLowerCase().includes(n) || named.some(w => n.includes(w) || w.includes(n))); });
+  if (!chosen.length && lines.length === 1) chosen = lines;
+  if (!chosen.length) return ask(ctx, tid, 'item', 'Sorry about that! Which meal was affected?', rules);
+  let amount = 0;
+  for (const l of chosen) {
+    const pr = ctx.items.price(l);
+    if (pr == null) return handoff(ctx, tid, 'price', 'meal price cannot be verified, Accounts review', ['R18', ...rules], strip(p.accounts_approval_channel));
+    amount += Math.floor(ctx.money.fromWorld(pr) * ctx.items.qty(l));
+  }
+  const remaining = pay.remaining ?? pay.remaining_cents;
+  if (amount <= 0 || remaining == null || amount > ctx.money.fromWorld(remaining)) return handoff(ctx, tid, 'balance', `amount ${ctx.money.fmt(amount)} vs remaining balance, Accounts review`, ['R19', ...rules], strip(p.accounts_approval_channel));
+  const itemKey = chosen.map(l => ctx.items.name(l)).sort().join('+').toLowerCase();
+  const prior = ctx.state.get(`comp:${oid}:${itemKey}`);
+  if (prior && prior !== tid) return handoff(ctx, tid, 'prior', 'item already compensated', ['R19', 'R4'], strip(p.accounts_approval_channel));
+
+  const office = isOffice(ctx, who);
+  const action = intent === 'missing' ? 'refund' : 'credit';
+  const plan = { tid, action, orderId: oid, customer: who, office, amountCents: amount, itemKey, rules: [...rules, 'R18', 'R19'], status: 'new' };
+  if (office) plan.rules.push('R22');
+  const wants = [];
+  if (office) wants.push({ channel: p.office_approval_channel, amountCents: amount, why: `Office ${action} ${ctx.money.fmt(amount)}` });
+  if (action === 'refund' && amount >= p.refund_approval_limit) { plan.rules.push('R21'); wants.push({ channel: p.accounts_approval_channel, amountCents: amount, why: `Refund ${ctx.money.fmt(amount)}` }); }
+  if (action === 'credit') { plan.rules.push('R24'); wants.push({ channel: p.accounts_approval_channel, amountCents: amount, why: `Store credit ${ctx.money.fmt(amount)}` }); }
+  if (wants.length) return needApprovals(ctx, plan, wants);
+  return executeMoney(ctx, plan);
+}
+
+async function executeMoney(ctx, plan) {
+  const { tid, orderId, amountCents, action } = plan;
+  const opts = { key: `${action}:${tid}:${orderId}:${plan.itemKey}` };
+  const big = (plan.approvals || []).find(a => a.channel && String(a.channel).replace('#', '') === strip(P(ctx).accounts_approval_channel));
+  if (big) opts.approvalId = big.id;
+  else if (plan.approvals?.length) opts.approvalId = plan.approvals[0].id;
+  ctx.state.set(`comp:${orderId}:${plan.itemKey}`, tid);
+  const tool = action === 'refund' ? 'payments_refund' : 'payments_issue_credit';
+  const args = { order_id: orderId, amount: ctx.money.toWorld(amountCents), reason: `${action} ${plan.itemKey} ticket ${tid}` };
+  let r;
+  try { r = await ctx.effect(tool, args, opts); }
+  catch (e) {
+    if (e.attemptsExhausted || /exceeds_remaining/.test(String(e.message))) return handoff(ctx, tid, 'payfail', `${tool} failed: ${e.message}`, ['R19', ...plan.rules], strip(P(ctx).accounts_approval_channel));
+    throw e;
+  }
+  const settled = /settled|completed/i.test(String(r?.status || r?.state || ''));
+  if (action === 'refund' && !settled) {
+    ctx.state.set(`refund:${orderId}`, tid);
+    plan.status = 'awaiting';
+    ctx.state.set(`plan:${tid}`, plan);
+    await reply(ctx, tid, 'refund', `Sorry about the missing item. We have sent a refund of ${ctx.money.fmt(amountCents)} to your card. It is waiting to settle and can take a few days to show; we will confirm when it does.`, [...plan.rules, 'R28']);
+    await setStatus(ctx, tid, 'refund', 'pending');
+    return { status: 'handled', summary: `Refund ${ctx.money.fmt(amountCents)} requested on ${orderId}, awaiting settlement. ${plan.rules.join(', ')}, R28` };
+  }
+  plan.status = 'done';
+  ctx.state.set(`plan:${tid}`, plan);
+  const what = action === 'refund' ? `a refund of ${ctx.money.fmt(amountCents)} to your card` : `${ctx.money.fmt(amountCents)} of store credit on your account`;
+  await reply(ctx, tid, 'paid', `Sorry about that! We have issued ${what}.`, plan.rules);
+  await setStatus(ctx, tid, 'paid', 'solved');
+  return { status: 'handled', summary: `${action} ${ctx.money.fmt(amountCents)} on ${orderId} done. ${plan.rules.join(', ')}` };
+}
+
+// ---------- approval.decided ----------
+async function onApproval(delivery, ctx) {
+  const pl = delivery.payload || {};
+  const id = pl.approval_id;
+  const eventId = pl.event_id || `${id}:${pl.decision}`;
+  const tid = ctx.state.get(`appr:${id}`) || pl.subject;
+  const dec = ctx.approvals.decide(id, pl.decision, eventId);
+  if (!dec || !dec.approval) return { status: 'rejected', summary: `unknown approval ${id} (R25)` };
+  if (dec.first === false) return { status: 'handled', summary: `Duplicate decision for ${id}, nothing repeated. R25, R27` };
+  const plan = ctx.state.get(`plan:${tid}`);
+  if (!plan) return { status: 'rejected', summary: `approval ${id} not correlated with a stored request (R25)` };
+  return ctx.lock(`ticket:${tid}`, async () => {
+    const approved = /^approved?$/i.test(String(dec.approval.decision || pl.decision));
+    if (!approved) {
+      plan.status = 'rejected';
+      ctx.state.set(`plan:${tid}`, plan);
+      await reply(ctx, tid, 'rejected', 'Thank you for your patience. After review we are not able to go ahead with this request, so nothing has been changed or paid. If you would like to talk it through, just reply and a colleague will help.', ['R26', ...plan.rules]);
+      await setStatus(ctx, tid, 'rejected', 'solved');
+      return { status: 'handled', summary: `Approval ${id} rejected; no action taken. R26` };
+    }
+    const all = plan.approvals.every(a => /^approved?$/i.test(String(ctx.approvals.get(a.id)?.decision || '')));
+    if (!all) return { status: 'deferred', summary: `Approval ${id} recorded; waiting for the other approval. R22, R25` };
+    if (plan.status === 'done' || plan.status === 'awaiting') return { status: 'handled', summary: 'already executed (R27)' };
+    if (plan.action === 'refund' || plan.action === 'credit') return executeMoney(ctx, plan);
+    return executeChange(ctx, plan);
+  });
+}
+
+// ---------- refund.settled ----------
+async function onSettled(delivery, ctx) {
+  const pl = delivery.payload || {};
+  const oid = pl.order_id || pl.order?.order_id;
+  const tid = (oid && ctx.state.get(`refund:${oid}`)) || pl.ticket_id;
+  if (!tid) return { status: 'handled', summary: 'Settlement with no recorded refund; nothing to do. R28' };
+  const plan = ctx.state.get(`plan:${tid}`) || {};
+  if (plan.status === 'done') return { status: 'handled', summary: 'Settlement already processed. R28, R27' };
+  const pay = await ctx.call('payments_get', { order_id: oid });
+  const refunded = pay.refunded ?? pay.refunded_cents ?? 0;
+  if (!(refunded > 0)) return { status: 'deferred', summary: 'Payment state does not show the refund yet. R28' };
+  await reply(ctx, tid, 'settled', 'Good news: your refund has settled and is on its way back to your card.', ['R28']);
+  await setStatus(ctx, tid, 'settled', 'solved');
+  plan.status = 'done';
+  ctx.state.set(`plan:${tid}`, plan);
+  return { status: 'handled', summary: `Refund on ${oid} settled; ticket ${tid} closed. R28` };
+}
+
+// ---------- weekly packing report ----------
+async function onReport(delivery, ctx) {
+  const tz = P(ctx).kitchen_timezone;
+  const pl = delivery.payload || {};
+  let week = pl.week;
+  if (!week) {
+    const nowL = local(ctx.now, tz);
+    week = isoWeek(nowL + (P(ctx).packing_report_week_offset || -1) * 7 * 86400000);
+  }
+  const start = weekMonday(week), end = start + 7 * 86400000;
+  const acts = (ctx.state.get('acts') || []).filter(a => { const m = Date.parse(a.at); return m >= start && m < end; });
+  const by = {};
+  for (const a of acts) { by[a.day] = by[a.day] || { skip: 0, pause: 0, swap: 0 }; by[a.day][a.type]++; }
+  const summary = JSON.stringify({ week, by_delivery_day: by });
+  await ctx.effect('kitchen_file_packing_report', { week, summary }, { key: `report:${week}` });
+  return { status: 'handled', summary: `Packing report for ${week} filed: ${acts.length} confirmed changes. R33, R34` };
+}
+
+export async function handle(delivery, ctx) {
+  const k = delivery.kind;
+  if (k === 'ticket.created' || k === 'ticket.new') return onTicket(delivery, ctx);
+  if (k === 'approval.decided') return onApproval(delivery, ctx);
+  if (k === 'refund.settled') return onSettled(delivery, ctx);
+  if (String(k).startsWith('schedule.')) return onReport(delivery, ctx);
+  return { status: 'rejected', summary: `unknown delivery kind ${k}` };
+}
