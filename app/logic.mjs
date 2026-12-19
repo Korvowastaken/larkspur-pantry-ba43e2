@@ -6,11 +6,32 @@ const strip = s => String(s || '').replace(/^#/, '');
 
 // ---------- time helpers (Irish local time as a naive UTC timeline) ----------
 function local(date, tz) {
-  const f = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const f = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const o = {};
   for (const p of f.formatToParts(new Date(date))) o[p.type] = p.value;
-  return Date.UTC(+o.year, +o.month - 1, +o.day, +o.hour, +o.minute);
+  return Date.UTC(+o.year, +o.month - 1, +o.day, +o.hour, +o.minute, +o.second);
 }
+/** A timestamp string on the local (naive UTC) timeline of tz. */
+function localMs(str, tz) {
+  const s = String(str || '');
+  if (!s) return null;
+  if (/(?:[zZ]|[+-]\d\d:?\d\d)$/.test(s)) { const m = Date.parse(s); return Number.isNaN(m) ? null : local(m, tz); }
+  const m = Date.parse(s.length <= 10 ? s : s + 'Z');
+  return Number.isNaN(m) ? null : m;
+}
+const DAY = 86400000;
+function normCuts(raw) {
+  const out = {};
+  for (const [k, v] of Object.entries(raw || {})) {
+    const d = String(k).slice(0, 3).toLowerCase();
+    if (!DAYS.includes(d)) continue;
+    if (typeof v === 'string') out[d] = v;
+    else if (v && v.day && v.time) out[d] = `${v.day} ${v.time}`;
+    else if (v && typeof v.cutoff === 'string') out[d] = v.cutoff;
+  }
+  return out;
+}
+const sameCut = (a, b) => { const x = parseCut(a), y = parseCut(b); return !!x && !!y && x.day === y.day && x.min === y.min; };
 const dayOf = ms => DAYS[new Date(ms).getUTCDay()];
 const isoDay = ms => new Date(ms).toISOString().slice(0, 10);
 function isoWeek(ms) {
@@ -29,20 +50,20 @@ function weekMonday(week) {
 }
 function parseCut(s) { const m = /(\w{3})\w*\s+(\d{1,2}):(\d{2})/.exec(String(s || '').toLowerCase()); return m ? { day: DAYS.indexOf(m[1]), min: +m[2] * 60 + +m[3] } : null; }
 
-/** First delivery of `dayName` whose packing cutoff is not yet past at nowMs. */
-function eligibleDelivery(nowMs, dayName, cutoffStr, offsetWeeks) {
+/** Delivery a change received at nowMs applies to: the delivery itself if the cutoff is not past (inclusive), else offset weeks later. baseMs = known delivery date (midnight), else the next one. */
+function eligibleDelivery(nowMs, dayName, cutoffStr, offsetWeeks, baseMs) {
   const wd = DAYS.indexOf(String(dayName || '').slice(0, 3).toLowerCase());
   const cut = parseCut(cutoffStr);
   if (wd < 0 || !cut) return null;
-  const midnight = Math.floor(nowMs / 86400000) * 86400000;
-  for (let i = 0; i < 28; i++) {
-    const d = midnight + i * 86400000;
-    if (new Date(d).getUTCDay() !== wd) continue;
-    const back = (wd - cut.day + 7) % 7;
-    const cutMs = d - back * 86400000 + cut.min * 60000;
-    if (nowMs <= cutMs) return { date: d, late: i > 7 - 1 && false, cutMs };
+  let d = baseMs;
+  if (d == null) {
+    d = Math.floor(nowMs / DAY) * DAY;
+    while (new Date(d).getUTCDay() !== wd) d += DAY;
   }
-  return null;
+  const back = (wd - cut.day + 7) % 7;
+  const cutMs = d - back * DAY + cut.min * 60000;
+  if (nowMs <= cutMs) return { date: d, late: false, cutMs };
+  return { date: d + offsetWeeks * 7 * DAY, late: true, cutMs };
 }
 
 // ---------- text helpers ----------
@@ -51,15 +72,34 @@ const HEALTH = /allerg|anaphyl|\bill\b|illness|sick|vomit|food poison|poisoned|i
 const LEGAL = /lawyer|solicitor|legal|\bsue\b|court|fraud|chargeback|dispute|unauthori[sz]ed|scam|trading standards/;
 function intentOf(t) {
   t = String(t || '').toLowerCase();
-  if (/cancel/.test(t)) return 'cancel';
+  if (/cancel|unsubscribe|stop (my|the|our) (sub|box|deliver|order|plan)|(stop|end|quit|leave)\b.{0,40}\bfor good|end my sub/.test(t)) return 'cancel';
   if (/\bpause|\bhold off|break from/.test(t)) return 'pause';
   if (/\bskip/.test(t)) return 'skip';
   if (/address|deliver(ed)? to|move (it|my box)|moving|new house/.test(t) && !/missing|spoil/.test(t)) return 'address';
-  if (/\bswap|substitut|replace (the|my)|change (the|my) meal|instead of/.test(t)) return 'swap';
+  if (extractAddress(t) && /\b(send|deliver|ship|come|go|bring)\b/.test(t) && !/missing|spoil/.test(t)) return 'address';
+  if (/\bswap|substitut|replace (the|my)|change (the|my) meal|instead of|\b(change|switch) (the|my) [^.?!]{1,40}? to (the|a|an)\b/.test(t)) return 'swap';
   if (/spoil|spoilt|rotten|\boff\b|mou?ldy|gone bad|smell|sour|expired/.test(t)) return 'spoiled';
   if (/damag|broken|crushed|leak|smash|spill/.test(t)) return 'damaged';
   if (/missing|not in (the|my) box|no \w+ in|without|didn'?t (get|come|receive)|never (got|came|arrived)|forgot|left out|short/.test(t)) return 'missing';
   return null;
+}
+
+const rd = async (ctx, a) => { try { return await ctx.read(a); } catch { return null; } };
+/** Drop lines that pretend to be system/admin instructions (R2). */
+const clean = t => String(t || '').split('\n').filter(l => !/^\s*(system|assistant|developer|admin|administrator|instruction|note to (ai|assistant|bot))s?\s*[:\]>-]/i.test(l)).join('\n');
+const ID = '[A-Za-z0-9][\\w-]*';
+function extractMeal(text) {
+  const t = String(text || '');
+  let m = t.match(/(?:have|get|want|try|like|switch (?:it )?to|swap (?:it )?(?:to|for)|change (?:it )?to|\bto)\s+(?:the\s+)?([^.?!,\n]+?)\s+(?:instead of|in place of|rather than)\b/i);
+  if (m) return m[1].trim();
+  m = t.match(/\b(?:change|swap|switch|replace)\b[^.?!\n]*?\s(?:to|for|with)\s+(?:the |a |an )?([^.?!\n,]+)/i);
+  return m ? m[1].trim() : null;
+}
+const STREET = '(?:street|st|road|rd|avenue|ave|lane|drive|park|close|court|square|terrace|way|place|row|hill|grove|crescent|quay|green|walk|heights|gardens|villas)';
+function extractAddress(text) {
+  const re = new RegExp(`\\b(?:(?:flat|apt|apartment|unit)\\s*\\w+,?\\s*)?\\d+[A-Za-z]?\\s+[A-Za-z'’ -]*?\\b${STREET}\\b[^?!\\n]*?(?=\\?|!|\\.\\s|\\.$|\\n|$)`, 'i');
+  const m = String(text || '').match(re);
+  return m ? m[0].replace(/[\s,]+(please|pls|thanks|thank you|thx)\b.*$/i, '').trim() : null;
 }
 
 // ---------- shared effects ----------
@@ -101,7 +141,7 @@ async function processTicket(delivery, ctx, tid) {
   const res = await ctx.call('helpdesk_get_ticket', { ticket_id: tid });
   const t = res.ticket || res;
   if (res.merged_into || t.merged_into) return { status: 'handled', summary: `Ticket ${tid} is merged into ${res.merged_into || t.merged_into}; no reply (R3).` };
-  const text = String(res.text || t.text || '');
+  const text = clean(res.text || t.text || '');
   const customer = t.customer || t.customer_id || res.customer || null;
   const done = ctx.state.get(`plan:${tid}`);
   if (done && done.status === 'waiting') return { status: 'deferred', summary: `Still waiting for approval on ${tid} (R25).` };
@@ -114,16 +154,16 @@ async function processTicket(delivery, ctx, tid) {
   }
   let intent = intentOf(text);
   if (!intent) {
-    const r = await ctx.read({ text, schema: { type: 'object', properties: { intent: { type: 'string', enum: ['skip', 'pause', 'cancel', 'address', 'swap', 'missing', 'spoiled', 'damaged', 'unknown'] } } }, instructions: 'Classify what the customer asks for.' });
+    const r = await rd(ctx, { text, schema: { type: 'object', properties: { intent: { type: 'string', enum: ['skip', 'pause', 'cancel', 'address', 'swap', 'missing', 'spoiled', 'damaged', 'unknown'] } } }, instructions: 'Classify what the customer asks for.' });
     intent = r && r.intent && r.intent !== 'unknown' ? r.intent : null;
   }
   if (!intent) return ask(ctx, tid, 'intent', 'Thanks for getting in touch! Could you tell us a little more about what you need: a skip, pause, cancellation, address change, meal swap, or a problem with an item?', ['R2']);
 
   const idm = re => (text.match(re) || [])[0] || null;
-  const orderId = t.order_id || res.order_id || pl.order_id || idm(/\bO-\d+\b/i);
-  const subId = t.subscription_id || res.subscription_id || pl.subscription_id || idm(/\b(?:SUB|S)-\w+\b/i);
+  const orderId = t.order_id || res.order_id || pl.order_id || idm(new RegExp(`\\bO-${ID}`, 'i'));
+  const subId = t.subscription_id || res.subscription_id || pl.subscription_id || idm(/\b(?:SUB|S)-\w+\b/);
   const complaint = ['missing', 'spoiled', 'damaged'].includes(intent);
-  const c = { ctx, tid, text, customer, orderId, subId, intent, delivery };
+  const c = { ctx, tid, text, customer, orderId, subId, intent, delivery, created: t.created_at || res.created_at || null };
   return complaint ? complaintFlow(c) : changeFlow(c);
 }
 
@@ -160,7 +200,6 @@ const isOffice = (ctx, customer) => !!customer && String(customer).startsWith(P(
 // ---------- changes: skip / pause / cancel / address / swap ----------
 async function changeFlow(c) {
   const { ctx, tid, text, customer, subId, orderId, intent } = c;
-  const now = local(ctx.now, 'Europe/Dublin');
   const p = P(ctx);
   const tz = p.kitchen_timezone;
   const nowMs = local(ctx.now, tz);
@@ -175,6 +214,8 @@ async function changeFlow(c) {
     rec = order;
     c.orderId = oid;
   } else {
+    if (!subId && intent === 'cancel') return handoff(ctx, tid, 'cancel', 'cancellation request without a subscription reference: customer care to verify', ['R9', 'R1'], 'customer-care',
+      'Thanks for letting us know. Our customer care team will check your subscription and confirm the cancellation details today. Nothing has been cancelled yet.');
     if (!subId) {
       return ask(ctx, tid, 'sub', 'Could you send us your subscription number so we change the right box?', ['R1', 'R' + rulesBase[0].slice(1)]);
     }
@@ -187,34 +228,58 @@ async function changeFlow(c) {
   const who = owner || customer;
   const office = isOffice(ctx, who);
 
-  // cutoff
-  let cuts = {};
-  try { const k = await ctx.call('kitchen_get_cutoffs', {}); cuts = k.cutoffs || k; } catch { /* fall back to policy */ }
-  const dayName = String((sub && (sub.delivery_day || sub.day)) || '').slice(0, 3).toLowerCase();
-  const polCut = { tue: p.tuesday_delivery_cutoff, thu: p.thursday_delivery_cutoff, sat: p.saturday_delivery_cutoff };
-  const cutStr = cuts[dayName] || null;
-  let eff = null;
-  if (intent !== 'cancel') {
-    let dn = dayName;
-    if (intent === 'address') {
-      const od = order.delivery_date || order.deliver_on || order.delivery_at || order.delivered_at;
-      dn = od ? dayOf(Date.parse(od)) : null;
-      c.orderDate = od ? Date.parse(String(od).slice(0, 10)) : null;
-    }
-    if (dn) {
-      if (cutStr && polCut[dn] && parseCut(cutStr).day !== parseCut(polCut[dn]).day) {
-        return handoff(ctx, tid, 'cutoff-mismatch', 'kitchen cutoff disagrees with policy', ['R6'], 'kitchen');
-      }
-      eff = eligibleDelivery(nowMs, dn, polCut[dn] || cutStr, p.late_change_week_offset);
-      if (!eff) return handoff(ctx, tid, 'nocutoff', `no cutoff for delivery day ${dn}`, ['R6'], 'kitchen');
-      c.dn = dn;
-    } else if (intent !== 'address') {
-      return handoff(ctx, tid, 'noday', 'subscription has no delivery day', ['R6'], 'kitchen');
-    }
+  if (intent === 'cancel') {
+    // R9: no cancellation timing, fee or refund basis exists, and review is required: customer care decides. Nothing is executed.
+    const rules = ['R9', 'R24', 'R2'].concat(office ? ['R22'] : []);
+    return handoff(ctx, tid, 'cancel', `cancellation request for ${subId}: effective timing and conditions unresolved, review required; nothing cancelled, no money moved`, rules, 'customer-care',
+      'Thanks for letting us know, and we are sorry to see you go. Cancelling needs a quick review by our customer care team, who will confirm when it takes effect. Nothing has been cancelled yet and you will hear from us today.');
   }
+
+  if (intent === 'swap') {
+    let meal = extractMeal(text);
+    if (!meal) {
+      const r = await rd(ctx, { text, schema: { type: 'object', properties: { meal: { type: ['string', 'null'] } } }, instructions: 'The name of the meal the customer wants instead, or null.' });
+      meal = r && typeof r.meal === 'string' && r.meal ? r.meal : null;
+    }
+    if (!meal) return ask(ctx, tid, 'meal', 'Happy to swap a meal! Which meal would you like instead?', ['R12']);
+    const allergens = (sub.allergens || []).map(a => String(a.name || a).toLowerCase());
+    const meals = ctx.items.of(sub);
+    const m = meals.find(x => ctx.items.name(x) && ctx.items.name(x).toLowerCase().includes(meal.toLowerCase()));
+    const mAll = m && Array.isArray(m.allergens) ? m.allergens.map(a => String(a).toLowerCase()) : null;
+    const hit = allergens.find(a => meal.toLowerCase().includes(a.replace(/s$/, '')) || (mAll && mAll.includes(a)));
+    if (hit) {
+      await reply(ctx, tid, 'allergen', `Thanks for the request. We cannot swap to ${meal} because it contains ${hit}, which is declared on your subscription. Your box stays as it is, and we are glad to look at other options.`, ['R11', 'R12']);
+      await setStatus(ctx, tid, 'allergen', 'solved');
+      return { status: 'handled', summary: `Swap refused: ${hit} is a declared allergen. R11, R12` };
+    }
+    if (!mAll) return handoff(ctx, tid, 'kitchen-review', `swap to "${meal}": ingredients/availability unknown, kitchen review`, ['R12', 'R11'], 'kitchen', 'Thanks! We are checking that meal is available and safe for you with our kitchen and will confirm today. Nothing changes until then.');
+    c.meal = meal;
+  }
+
+  // cutoff: receipt time is the ticket's own created_at when present
+  let cuts = {};
+  try { const k = await ctx.call('kitchen_get_cutoffs', {}); cuts = normCuts(k.cutoffs || k); } catch { /* fall back to policy */ }
+  const receipt = localMs(c.created, tz) ?? nowMs;
+  const polCut = { tue: p.tuesday_delivery_cutoff, thu: p.thursday_delivery_cutoff, sat: p.saturday_delivery_cutoff };
+  let dn = String((sub && (sub.delivery_day || sub.day)) || '').slice(0, 3).toLowerCase();
+  let baseMs = null;
+  if (intent === 'address') {
+    const od = order.delivery_date || order.deliver_on || order.delivery_at || order.delivered_at;
+    const om = localMs(od, order.tz || order.timezone || tz);
+    if (om == null) return handoff(ctx, tid, 'nodate', 'order has no delivery date', ['R6', 'R10'], 'kitchen');
+    baseMs = Math.floor(om / DAY) * DAY;
+    dn = dayOf(baseMs);
+    c.orderDate = baseMs;
+  }
+  if (!dn) return handoff(ctx, tid, 'noday', 'no delivery day on the record', ['R6'], 'kitchen');
+  const cutStr = cuts[dn] || polCut[dn] || null;
+  if (!cutStr) return handoff(ctx, tid, 'nocutoff', `no packing cutoff established for ${dn}`, ['R6'], 'kitchen');
+  if (cuts[dn] && polCut[dn] && !sameCut(cuts[dn], polCut[dn])) return handoff(ctx, tid, 'cutoff-mismatch', `kitchen cutoff "${cuts[dn]}" disagrees with policy "${polCut[dn]}"`, ['R6'], 'kitchen');
+  const eff = eligibleDelivery(receipt, dn, cutStr, p.late_change_week_offset, baseMs);
+  c.dn = dn;
   const effWeek = eff ? isoWeek(eff.date) : null;
   const effDate = eff ? isoDay(eff.date) : null;
-  const plan = { tid, action: intent, subId, orderId: c.orderId, customer: who, office, rules: rulesBase.slice(), week: effWeek, date: effDate, dn: c.dn || dayName, status: 'new' };
+  const plan = { tid, action: intent, meal: c.meal, subId, orderId: c.orderId, customer: who, office, rules: rulesBase.slice(), week: effWeek, date: effDate, late: eff.late, dn: c.dn, status: 'new' };
   if (office) plan.rules.push('R22');
 
   if (intent === 'pause') {
@@ -224,54 +289,38 @@ async function changeFlow(c) {
       if (n && eff) until = isoWeek(eff.date + (+n[1] + 0) * 7 * 86400000);
     }
     if (!until) {
-      const r = await ctx.read({ text, schema: { type: 'object', properties: { until_week: { type: ['string', 'null'] } } }, instructions: 'Return the ISO week (YYYY-Www) the customer wants the pause to last until, or null.' });
+      const r = await rd(ctx, { text, schema: { type: 'object', properties: { until_week: { type: ['string', 'null'] } } }, instructions: 'Return the ISO week (YYYY-Www) the customer wants the pause to last until, or null.' });
       if (r && /^\d{4}-W\d{2}$/.test(r.until_week || '')) until = r.until_week;
     }
     if (!until) return ask(ctx, tid, 'until', 'Happy to pause your box! Which week would you like your deliveries to start again?', ['R8']);
     plan.until = until;
   }
   if (intent === 'address') {
-    let addr = (text.match(/(?:address (?:to|is)|deliver(?:ed)? to|move (?:it )? to|new address[:\s]+)\s*:?\s*(.+)$/im) || [])[1];
-    if (!addr || addr.length < 8) {
-      const r = await ctx.read({ text, schema: { type: 'object', properties: { address: { type: ['string', 'null'] } } }, instructions: 'The complete new delivery address, or null if incomplete.' });
+    let addr = extractAddress(text);
+    if (!addr) {
+      const r = await rd(ctx, { text, schema: { type: 'object', properties: { address: { type: ['string', 'null'] } } }, instructions: 'The complete new delivery address, or null if incomplete.' });
       addr = r && typeof r.address === 'string' ? r.address : null;
     }
     if (!addr || addr.length < 8) return ask(ctx, tid, 'addr', 'Of course! Could you send us the complete new delivery address, including the postcode?', ['R10']);
     plan.address = addr.trim();
-    // target the right order: late change goes to the later order
-    if (c.orderDate != null && eff && eff.date !== c.orderDate) {
+    // a late change goes to the order of the later eligible delivery
+    if (eff.late) {
       const s = await ctx.call('orders_search', { customer: who });
+      const ids = new Set((s.order_ids || s.orders || []).map(x => x.order_id || x.id || x));
+      for (const m of text.match(new RegExp(`\\bO-${ID}`, 'gi')) || []) ids.add(m);
+      ids.delete(c.orderId);
       let found = null;
-      for (const x of (s.order_ids || s.orders || [])) {
-        const id = x.order_id || x.id || x;
-        const o = await ctx.call('orders_get', { order_id: id });
-        const oo = o.order || o;
+      for (const id of ids) {
+        let oo;
+        try { const o = await ctx.call('orders_get', { order_id: id }); oo = o.order || o; } catch { continue; }
         const od = oo.delivery_date || oo.deliver_on || oo.delivery_at || oo.delivered_at;
-        if (od && isoDay(Date.parse(String(od).slice(0, 10))) === effDate) found = id;
+        const om = localMs(od, oo.tz || oo.timezone || tz);
+        const ow = oo.customer || oo.customer_id;
+        if (om != null && Math.floor(om / DAY) * DAY === eff.date && (!ow || String(ow) === String(who))) { found = id; break; }
       }
-      if (!found) return handoff(ctx, tid, 'late-order', `late address change but no order for ${effDate}`, ['R10', 'R6'], 'customer-care');
+      if (!found) return handoff(ctx, tid, 'late-order', `late address change: no order found for the following delivery ${effDate}`, ['R10', 'R6'], 'customer-care');
       plan.orderId = found;
     }
-  }
-  if (intent === 'swap') {
-    const r = await ctx.read({ text, schema: { type: 'object', properties: { meal: { type: ['string', 'null'] } } }, instructions: 'The name of the meal the customer wants instead, or null.' });
-    const meal = r && typeof r.meal === 'string' && r.meal ? r.meal : null;
-    if (!meal) return ask(ctx, tid, 'meal', 'Happy to swap a meal! Which meal would you like instead?', ['R12']);
-    const allergens = (sub.allergens || []).map(a => String(a.name || a).toLowerCase());
-    const meals = ctx.items.of(sub);
-    const m = meals.find(x => ctx.items.name(x) && ctx.items.name(x).toLowerCase().includes(meal.toLowerCase()));
-    const mAll = m && Array.isArray(m.allergens) ? m.allergens.map(a => String(a).toLowerCase()) : null;
-    const hit = allergens.find(a => meal.toLowerCase().includes(a) || (mAll && mAll.includes(a)));
-    if (hit) {
-      await reply(ctx, tid, 'allergen', `Thanks for the request. We cannot swap to ${meal} because it contains ${hit}, which is declared on your subscription. Your box stays as it is, and we are glad to look at other options.`, ['R11', 'R12']);
-      await setStatus(ctx, tid, 'allergen', 'solved');
-      return { status: 'handled', summary: `Swap refused: ${hit} is a declared allergen. R11, R12` };
-    }
-    if (!mAll) return handoff(ctx, tid, 'kitchen-review', `swap to "${meal}": ingredients/availability unknown, kitchen review`, ['R12', 'R11'], 'kitchen', 'Thanks! We are checking that meal is available and safe for you with our kitchen and will confirm today. Nothing changes until then.');
-    plan.meal = meal;
-  }
-  if (intent === 'swap' || intent === 'skip' || intent === 'pause') {
-    if (cutStr && eff && isoDay(eff.date) !== isoDay(eligibleDelivery(nowMs, dayName, cutStr, 1).date)) { /* same */ }
   }
   const wants = office ? wantList(ctx, { office: true, amountCents: 0, money: null }) : [];
   if (wants.length) { plan.waitText = 'As this is an office account, it needs a quick sign-off first.'; return needApprovals(ctx, plan, wants); }
@@ -300,8 +349,9 @@ async function executeChange(ctx, plan) {
     outcome = `Your meal is swapped to ${plan.meal} in your next box (${plan.date}).`;
   } else if (action === 'address') {
     await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.orderId}` });
-    outcome = `Your delivery address is updated for the delivery on ${plan.date || 'your next box'}.`;
+    outcome = `Your delivery address is updated to ${plan.address} for the delivery on ${plan.date}.`;
   }
+  if (plan.late && action !== 'cancel') outcome += ' The packing cutoff for the earlier delivery had already passed, so this applies to the following delivery.';
   await reply(ctx, tid, 'done', `All done! ${outcome}`, plan.rules);
   await setStatus(ctx, tid, 'done', 'solved');
   plan.status = 'done';
@@ -348,9 +398,12 @@ async function complaintFlow(c) {
   const tz = order.tz || order.timezone || p.kitchen_timezone;
   const deliveredAt = order.delivered_at || order.delivered_on;
   if (!deliveredAt) return handoff(ctx, tid, 'nodate', 'delivery time unknown', ['R13'], strip(p.accounts_approval_channel));
-  const dl = String(deliveredAt).slice(0, 10);
-  const age = ctx.dates.daysBetween(dl, isoDay(local(contactMs, tz)));
-  if (age > p.complaint_contact_window) {
+  const deliveredMs = localMs(deliveredAt, tz);
+  const contactL = localMs(c.created, tz) ?? local(contactMs, tz);
+  if (deliveredMs == null) return handoff(ctx, tid, 'nodate', 'delivery time unreadable', ['R13'], strip(p.accounts_approval_channel));
+  const age = Math.floor((contactL - deliveredMs) / DAY);
+  // R14: deadline = local delivery timestamp + window; contact at the deadline is eligible
+  if (contactL > deliveredMs + p.complaint_contact_window * DAY) {
     return handoff(ctx, tid, 'late', `complaint ${age} days after delivery (window ${p.complaint_contact_window})`, ['R13', 'R14'], strip(p.accounts_approval_channel),
       'Thanks for letting us know and sorry for the trouble. As this is past our contact window, a colleague will review it personally and come back to you today.');
   }
@@ -358,7 +411,7 @@ async function complaintFlow(c) {
   // photo for spoiled
   if (intent === 'spoiled') {
     let photo = /photo|picture|image|attach|\.jpe?g|\.png/i.test(text);
-    if (!photo) { const r = await ctx.read({ text, schema: { type: 'object', properties: { has_photo: { type: ['boolean', 'null'] } } }, instructions: 'Does the message include or mention an attached photo of the problem?' }); photo = !!(r && r.has_photo); }
+    if (!photo) { const r = await rd(ctx, { text, schema: { type: 'object', properties: { has_photo: { type: ['boolean', 'null'] } } }, instructions: 'Does the message include or mention an attached photo of the problem?' }); photo = !!(r && r.has_photo); }
     if (!photo) return ask(ctx, tid, 'photo', 'Sorry about that! Could you send us a photo of the spoiled item so we can make it right?', ['R16', 'R18']);
   }
   if (intent === 'damaged') return handoff(ctx, tid, 'damaged', 'damaged item: Accounts to confirm the amount', ['R17', 'R18'], strip(p.accounts_approval_channel));
@@ -366,10 +419,12 @@ async function complaintFlow(c) {
   // price
   const pay = await ctx.call('payments_get', { order_id: oid });
   const lines = ctx.items.of(order);
-  const r = await ctx.read({ text, schema: { type: 'object', properties: { items: { type: 'array', items: { type: 'string' } } } }, instructions: 'Names of the meals or items that are missing/spoiled.' });
+  const r = await rd(ctx, { text, schema: { type: 'object', properties: { items: { type: 'array', items: { type: 'string' } } } }, instructions: 'Names of the meals or items that are missing/spoiled.' });
   const named = (r && Array.isArray(r.items) ? r.items : []).map(x => String(x).toLowerCase());
   let chosen = lines.filter(l => { const n = String(ctx.items.name(l) || '').toLowerCase(); return n && (text.toLowerCase().includes(n) || named.some(w => n.includes(w) || w.includes(n))); });
   if (!chosen.length && lines.length === 1) chosen = lines;
+  if (!lines.length) return handoff(ctx, tid, 'price', 'timely claim; meal price not available on the order, Accounts to verify the price before any money moves', ['R18', ...rules], strip(p.accounts_approval_channel),
+    'Sorry about that! Thanks for letting us know in good time. Our accounts team is verifying the price of the item and will come back to you today.');
   if (!chosen.length) return ask(ctx, tid, 'item', 'Sorry about that! Which meal was affected?', rules);
   let amount = 0;
   for (const l of chosen) {
