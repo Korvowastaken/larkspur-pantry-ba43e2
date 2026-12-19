@@ -1,6 +1,5 @@
-- R5-01/02: re-ran both exact scenarios with the real kitchen shape (tue/thu/sat "sun 18:00"...). Cutoff inclusive, late goes to the following order; output looked correct.
-- Only defect found: the address effect key was `addr:<order>` only, so another ticket/earlier run on the same order could swallow the call. Now `addr:<ticket>:<order>` (re-sent ticket still repeats nothing).
-- Test added for the re-sent ticket (17 pass; run with `node --test tests/*.test.mjs`).
-- Open: real cause of the R5 check failure still unknown (reply has weekday, date, ISO date, rule ids; status solved).
+- R5-01/02 re-run with the exact check shapes (replies as array, tue/thu/sat "sun 18:00"...): cutoff inclusive, late goes to the following order with consent; address, reply (weekday, date, ISO date, rule ids, sign-off) and status solved all as expected. No logic change needed; added a regression test with those shapes (18 pass: `node --test tests/*.test.mjs`).
+- Address effect key is `addr:<ticket>:<order>` (a re-sent ticket repeats nothing, another ticket on the same order is not swallowed).
+- Open: real cause of the R5 check failure still unknown; possible suspects are the closing status wording or an expected team note/kitchen post after a successful change.
 - Open: skip/pause/swap/cancel never call subscription tools (no review mechanism), so the packing report stays empty.
 - Open: Accounts referrals are teamchat_post, not approval requests; no retry-limit logic.

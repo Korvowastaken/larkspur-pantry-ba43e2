@@ -206,3 +206,26 @@ test('a different ticket changing the same order is not swallowed by an earlier 
   await run(w, '2026-07-12T17:00:00Z');
   assert.equal(w.effects.filter(x => x.tool === 'orders_update_address').length, 1);
 });
+
+test('R5 check shapes: replies as an array, real kitchen cutoffs; boundary and one second late', async () => {
+  const orders = {
+    'O-tuesday': { customer: 'ava@example.com', total: 4500, delivered_at: '2026-07-14T12:00:00+01:00', tz: 'Europe/Dublin', final_sale: false, gift_card: false, address: '8 Main Street, Dublin, D02 X285' },
+    'O-following': { customer: 'ava@example.com', total: 4500, delivered_at: '2026-07-21T12:00:00+01:00', tz: 'Europe/Dublin', final_sale: false, gift_card: false, address: '8 Main Street, Dublin, D02 X285' },
+  };
+  for (const [created, now, text, want] of [
+    ['2026-07-12T18:00:00+01:00', '2026-07-12T17:00:00Z', "Could Tuesday's box come to 9 Main Street, Dublin, D02 X285 please? Order O-tuesday.", 'O-tuesday'],
+    ['2026-07-12T18:00:01+01:00', '2026-07-12T17:00:01Z', "Can you send my Tuesday box O-tuesday to 9 Main Street, Dublin, D02 X285? If I've left it too late, just change the following Tuesday's box O-following instead. That's fine with me.", 'O-following'],
+  ]) {
+    const w = fakeWorld({
+      helpdesk_get_ticket: () => ({ ticket_id: 'T-x', ticket: { customer: 'ava@example.com', order_id: 'O-tuesday', created_at: created, status: 'open' }, text, replies: [], merged_into: null }),
+      helpdesk_search: () => ({ ticket_ids: ['T-x'] }),
+      orders_search: () => ({ order_ids: ['O-tuesday', 'O-following'] }),
+      orders_get: ({ order_id }) => orders[order_id],
+      payments_get: () => ({ paid: 4500, refunded: 0, credited: 0, remaining: 4500 }),
+      kitchen_get_cutoffs: () => ({ cutoffs: { tue: 'sun 18:00', thu: 'tue 18:00', sat: 'thu 18:00' }, tz: 'Europe/Dublin' }),
+    });
+    const { outputs } = await runApp({ policy, logic: { handle }, world: w, deliveries: [{ kind: 'ticket.created', virtual_now: now, payload: { ticket_id: 'T-x', order_id: 'O-tuesday' } }] });
+    assert.equal(outputs[0].status, 'handled');
+    assert.equal(w.effects.find(e => e.tool === 'orders_update_address').args.order_id, want);
+  }
+});
