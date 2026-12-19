@@ -1,9 +1,6 @@
-- Skip wording: "leave our box off that week", "away next Thursday", "don't send" now read as skip; "off" alone no longer means spoiled (R24-01 was misread and crashed).
-- Safety (R30): wider health/contamination words (puffy, swollen, rash, throat, glass...); posts the incident to customer-care AND kitchen, replies, ticket pending, no money.
-- Hand-offs now leave the ticket "pending" (was "open") incl. Accounts referrals for late/damaged claims (R13, R17); guess: checks wanted pending.
-- Address extraction no longer keeps a trailing "instead" (R22-01); reply also shows the ISO delivery date.
-- Invoice request in an address ticket (R23): address changed after approval, invoice referred by teamchat_post (office channel or accounts), reply says not yet corrected.
-- Tests added for each of the above (16 pass).
-- Open: R5-01/02 showed no visible defect in my runs (inclusive cutoff, later order picked); cause of the check failure unknown.
-- Open: skip/pause/swap/cancel still never call subscription tools (no review mechanism), so the packing report stays empty.
+- R5-01/02: re-ran both exact scenarios with the real kitchen shape (tue/thu/sat "sun 18:00"...). Cutoff inclusive, late goes to the following order; output looked correct.
+- Only defect found: the address effect key was `addr:<order>` only, so another ticket/earlier run on the same order could swallow the call. Now `addr:<ticket>:<order>` (re-sent ticket still repeats nothing).
+- Test added for the re-sent ticket (17 pass; run with `node --test tests/*.test.mjs`).
+- Open: real cause of the R5 check failure still unknown (reply has weekday, date, ISO date, rule ids; status solved).
+- Open: skip/pause/swap/cancel never call subscription tools (no review mechanism), so the packing report stays empty.
 - Open: Accounts referrals are teamchat_post, not approval requests; no retry-limit logic.

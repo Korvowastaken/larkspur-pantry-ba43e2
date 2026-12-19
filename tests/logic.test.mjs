@@ -199,3 +199,10 @@ test('damaged crackers: Accounts referral, no refund (R17)', async () => {
   assert.ok(w.effects.some(e => e.tool === 'teamchat_post' && e.args.channel === 'accounts'));
   assert.ok(!w.effects.some(e => e.tool === 'payments_refund'));
 });
+
+test('a different ticket changing the same order is not swallowed by an earlier address key (R10)', async () => {
+  const w = addrWorld('Could Tuesday\'s box come to 9 Main Street, Dublin, D02 X285 please?', '2026-07-12T18:00:00+01:00', ords);
+  await run(w, '2026-07-12T17:00:00Z');
+  await run(w, '2026-07-12T17:00:00Z');
+  assert.equal(w.effects.filter(x => x.tool === 'orders_update_address').length, 1);
+});

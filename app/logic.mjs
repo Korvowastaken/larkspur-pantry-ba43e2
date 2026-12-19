@@ -411,7 +411,7 @@ async function reviewHandoff(ctx, plan) {
 async function executeChange(ctx, plan) {
   const { tid, action } = plan;
   if (action !== 'address') return reviewHandoff(ctx, plan);
-  await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.orderId}` });
+  await ctx.effect('orders_update_address', { order_id: plan.orderId, address: plan.address }, { key: `addr:${plan.tid}:${plan.orderId}` });
   let outcome = `Your delivery address is updated to ${plan.address} for the delivery on ${nice(Date.parse(plan.date))} (${plan.date}).`;
   if (plan.late) outcome += ' The packing cutoff for the earlier delivery had already passed, so this applies to the following delivery, as you agreed.';
   if (plan.invoice) {
